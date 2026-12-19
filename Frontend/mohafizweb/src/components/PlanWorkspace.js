@@ -3043,10 +3043,8 @@ export default function PlanWorkspace() {
   useEffect(() => {
     if (!scenario || mapRef.current) return;
 
-    const fw = scenario.flooded_bbox[0];
-    const fs = scenario.flooded_bbox[1];
-    const fe = scenario.flooded_bbox[2];
-    const fn = scenario.flooded_bbox[3];
+    // With no flooding there is no flooded box, so show the whole study area.
+    const [fw, fs, fe, fn] = scenario.flooded_bbox || scenario.flood_image_bounds;
 
     mapRef.current = new maplibregl.Map({
       container: mapContainer.current,
