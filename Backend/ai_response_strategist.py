@@ -13,6 +13,7 @@ coverage vs. terrain modification) differs.
 """
 import time as _time
 
+import site_check
 import ai_response_candidates as RC
 import response_validation as RV
 from response_validation import DEFAULT_WARNING_RADIUS_M, DEFAULT_EVAC_RADIUS_M
@@ -486,6 +487,8 @@ def run_response_strategist(uncovered_zones, cause_type, ctx, max_proposals=4, m
 
             candidates = RC.generate_candidates(action_type, zone["bbox"], ctx)
             candidates = RC.filter_out_overlapping(candidates, existing_actions)
+            candidates = [c for c in candidates
+                          if site_check.near_flood(c["lon"], c["lat"], ctx["water_level_m"])]
             if not candidates:
                 trace.append({"event": "no_candidates", "zone_index": zone_index, "action_type": action_type})
                 continue
@@ -654,6 +657,8 @@ def run_response_strategist(uncovered_zones, cause_type, ctx, max_proposals=4, m
             try:
                 cands = RC.generate_candidates(action_type, zone["bbox"], ctx)
                 cands = RC.filter_out_overlapping(cands, existing_actions)
+                cands = [c for c in cands
+                         if site_check.near_flood(c["lon"], c["lat"], ctx["water_level_m"])]
             except Exception:
                 continue
             if not cands:

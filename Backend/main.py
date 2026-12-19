@@ -1188,6 +1188,7 @@ def ai_response_compare(request: AIResponseCompareRequest):
             request.water_level_m, roads, request.existing_response_actions,
             cause_type=cause_type, rainfall_band=request.rainfall_band,
         )
+        ctx["water_level_m"] = request.water_level_m
 
         strategist_result = ai_response_strategist.run_response_strategist(
             hazard["uncovered_zones"], cause_type, ctx,

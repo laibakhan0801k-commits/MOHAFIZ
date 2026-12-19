@@ -6447,9 +6447,9 @@ export default function PlanWorkspace() {
             return;
           }
 
-          // Prevention measures are also checked against the nullah's
-          // capacity and the land at that point.
-          if (planTypeRef.current === 'prevention' && !isLegacyCustom && !customActionDef) {
+          // Every placement has to be at the flood; prevention measures are
+          // also checked against the nullah's capacity and the land there.
+          {
             let site = null;
             try {
               const res = await fetch(API_URL + '/prevention/site-check', {

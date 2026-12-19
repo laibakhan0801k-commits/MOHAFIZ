@@ -589,6 +589,8 @@ def run_prevention_proposer(priority_zones, cause_type, elevation, dem_bounds, w
 
             candidates = AC.generate_candidate_points(action_type, zone["bbox"], waterways_geojson, buildings_geojson)
             candidates = AC.filter_out_overlapping(candidates, existing_plan_actions)
+            candidates = [c for c in candidates
+                          if site_check.near_flood(c["lon"], c["lat"], water_level_m)]
             if not candidates:
                 trace.append({"event": "no_candidates", "zone_index": zone_index, "action_type": action_type})
                 continue  # try the next action type for this zone
@@ -790,9 +792,12 @@ def run_prevention_proposer(priority_zones, cause_type, elevation, dem_bounds, w
             # that comes back is several real structures whose combined
             # impact is visible in the comparison panel.
             for cand, params, res in accepted_batch:
-                # A later zone can pick the spot an earlier one already took.
+                # Two of the same measure must not sit on top of each other.
+                # A 10,000 m² pond is about 113 m across.
+                gap_m = 120 if action_type == "retentionPond" else 40
                 if any(q["action_type"] == action_type
-                       and q["location"] == {"lon": cand["lon"], "lat": cand["lat"]}
+                       and ((q["location"]["lon"] - cand["lon"]) * 92600) ** 2
+                       + ((q["location"]["lat"] - cand["lat"]) * 111320) ** 2 < gap_m ** 2
                        for q in proposals):
                     continue
                 # Same capacity and land checks a manual click faces.

@@ -203,11 +203,29 @@ def land_use(lon, lat):
 
 
 def _flood_within(lon, lat, water_level_m, radius_m):
+    """Is there flood water within radius_m (ground distance) of this point?"""
     hand, _ = flood_engine.load_dem()
-    wet = hand <= flood_engine.flood_limit(water_level_m)
     row, col = _grid_cell(lon, lat)
-    k = int(radius_m // 28) + 1
-    return bool(wet[max(0, row - k):row + k + 1, max(0, col - k):col + k + 1].any())
+    k = int(radius_m // 25) + 2
+    r0, c0 = max(0, row - k), max(0, col - k)
+    window = (slice(r0, row + k + 1), slice(c0, col + k + 1))
+    rr, cc = np.nonzero(hand[window] <= flood_engine.flood_limit(water_level_m)[window])
+    if not len(rr):
+        return False
+    west, south, east, north = flood_engine.get_dem_bounds()
+    rows, cols = hand.shape
+    dy = (north - (rr + r0 + 0.5) / rows * (north - south) - lat) * _MY
+    dx = (west + (cc + c0 + 0.5) / cols * (east - west) - lon) * _MX
+    return bool((np.hypot(dx, dy) <= radius_m).any())
+
+
+# Every measure and response action has to be where the flood is: in the
+# water, or on dry ground this close to it (shelters and posts must be dry).
+FLOOD_REACH_M = 300
+
+
+def near_flood(lon, lat, water_level_m):
+    return _flood_within(lon, lat, water_level_m, FLOOD_REACH_M)
 
 
 # ---------------------------------------------------------------------
@@ -258,8 +276,10 @@ def check(action, lon, lat, water_level_m):
             if kind == "institution":
                 reason = reason or text
             facts.append(f"Room for a pond of up to about {math.pi * room * room:,.0f} m²")
-            if not _flood_within(lon, lat, water_level_m, 500):
-                reason = reason or "No flood water within 500 m, so a pond here has nothing to store"
+
+    if not near_flood(lon, lat, water_level_m):
+        reason = (f"No flood within {FLOOD_REACH_M} m of this spot. Place it in the "
+                  "flooded (blue) area or next to it")
 
     return {"ok": reason is None, "reason": reason, "facts": facts, "room_m": room,
             "max_width_m": max_width}
