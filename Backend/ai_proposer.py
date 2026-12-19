@@ -790,6 +790,11 @@ def run_prevention_proposer(priority_zones, cause_type, elevation, dem_bounds, w
             # that comes back is several real structures whose combined
             # impact is visible in the comparison panel.
             for cand, params, res in accepted_batch:
+                # A later zone can pick the spot an earlier one already took.
+                if any(q["action_type"] == action_type
+                       and q["location"] == {"lon": cand["lon"], "lat": cand["lat"]}
+                       for q in proposals):
+                    continue
                 # Same capacity and land checks a manual click faces.
                 site = site_check.check(action_type, cand["lon"], cand["lat"], water_level_m)
                 room = site.get("room_m")
