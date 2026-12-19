@@ -19,6 +19,8 @@ import flood_engine
 import channel_model
 import road_flooding
 import routing
+import site_check
+import waterlogging
 import prevention_validation
 import prevention_coverage
 import ai_hazard_analyst
@@ -285,7 +287,15 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
                 "order": record["order"],
             }
 
+        # Rain that the street drains cannot carry, ponding in low ground.
+        ponding = None
+        if request.cause_type in ("rainfall", "drainage_failure") and water_level_m < channel_model.RIVER:
+            ponding = waterlogging.report(
+                water_level_m, channel_model.split_level(water_level_m)[0],
+                remaining if request.cause_type == "drainage_failure" else 1.0)
+
         return {
+            "waterlogging": ponding,
             "scenario_id": scenario.id,
             "cause_type": request.cause_type,
             "rainfall_band": rainfall_band_info,
@@ -530,6 +540,19 @@ class PreventionAction(BaseModel):
     params: dict = {}
     line_coords: list = None
     target_waterway_id: int = None
+
+
+class SiteCheckRequest(BaseModel):
+    action_type: str
+    lat: float
+    lon: float
+    water_level_m: float
+
+
+@app.post("/prevention/site-check")
+def prevention_site_check(request: SiteCheckRequest):
+    """Nullah capacity and land checks for one placement (site_check.py)."""
+    return site_check.check(request.action_type, request.lon, request.lat, request.water_level_m)
 
 
 class PreventionSimulateRequest(BaseModel):

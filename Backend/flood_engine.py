@@ -117,7 +117,15 @@ MIN_FLOOD_DEPTH_M = 0.15
 
 def flood_limit(water_level_m: float):
     """Per-cell grid: highest HAND value that counts as flooded."""
-    return stage_grid(water_level_m) - MIN_FLOOD_DEPTH_M
+    return _limit_cached(round(max(0.0, float(water_level_m)), 1))
+
+
+# Cached because callers ask once per building or road node.
+@lru_cache(maxsize=64)
+def _limit_cached(level_mm: float):
+    limit = stage_grid(level_mm) - MIN_FLOOD_DEPTH_M
+    limit.setflags(write=False)
+    return limit
 
 
 def severity_to_water_level(severity: float) -> float:
@@ -361,7 +369,7 @@ def compute_flood_extent(water_level_m: float):
     return flooded, stats
 
 
-def render_flood_png_base64(flooded_mask):
+def render_flood_png_base64(flooded_mask, color=(37, 99, 235)):
     """
     Turns the flooded boolean grid into a transparent blue PNG,
     ready to drape directly onto the map at the DEM's real coordinates.
@@ -370,7 +378,7 @@ def render_flood_png_base64(flooded_mask):
     rgba = np.zeros((height, width, 4), dtype=np.uint8)
 
     # Blue where flooded, fully transparent everywhere else
-    rgba[flooded_mask] = [37, 99, 235, 170]  # R, G, B, alpha
+    rgba[flooded_mask] = [*color, 170]  # R, G, B, alpha
 
     img = Image.fromarray(rgba, mode="RGBA")
     buffer = io.BytesIO()

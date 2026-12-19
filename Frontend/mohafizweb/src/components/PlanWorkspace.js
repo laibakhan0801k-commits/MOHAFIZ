@@ -5733,6 +5733,52 @@ export default function PlanWorkspace() {
     });
     mapResizeObserver.observe(mapContainer.current);
 
+    async function showOnlyFlooded(map) {
+      try {
+        const res = await fetch(API_URL + '/flood-depth-grid', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ water_level_m: scenario.water_level_m }),
+        });
+        if (!res.ok) return;
+        const grid = await res.json();
+        const wet = function (point) {
+          if (!point) return false;
+          const i = floodGridIndex(point[1], point[0], grid);
+          return !!i && floodDepthAtCell(i.row, i.col, grid) > 0;
+        };
+        const touchesWater = function (coords) {
+          return typeof coords[0] === 'number' ? wet(coords) : coords.some(touchesWater);
+        };
+        const keep = function (sourceId, data, test) {
+          const source = map.getSource(sourceId);
+          if (source && data) source.setData({ type: 'FeatureCollection', features: data.features.filter(test) });
+        };
+        // Every building stays, so the city is still 3D; the flooded ones
+        // are painted red.
+        const buildings = buildingsDataRef.current;
+        if (buildings && map.getSource('buildings') && map.getLayer('buildings-3d')) {
+          map.getSource('buildings').setData({
+            type: 'FeatureCollection',
+            features: buildings.features.map(function (f, i) {
+              return Object.assign({}, f, {
+                properties: Object.assign({}, f.properties, { wet: wet(buildingPointsRef.current[i]) }),
+              });
+            }),
+          });
+          map.setPaintProperty('buildings-3d', 'fill-extrusion-color',
+            ['case', ['==', ['get', 'wet'], true], '#dc2626', '#94a3b8']);
+        }
+        for (const [sourceId, url] of [['plan-drainage-risk', '/data/drainage_risk.geojson'],
+                                       ['plan-road-low-points', '/data/road_low_points.geojson']]) {
+          const data = await (await fetch(url)).json();
+          keep(sourceId, data, function (f) { return touchesWater(f.geometry.coordinates); });
+        }
+      } catch (err) {
+        console.error('flooded-only filter failed, showing all layers', err);
+      }
+    }
+
     mapRef.current.on('load', async () => {
       const map = mapRef.current;
       const w = scenario.flood_image_bounds[0];
@@ -5751,6 +5797,14 @@ export default function PlanWorkspace() {
         source: 'flood-overlay',
         paint: { 'raster-opacity': 0.55 },
       });
+      if (scenario.waterlogging && scenario.waterlogging.image) {
+        map.addSource('waterlogging', {
+          type: 'image',
+          url: scenario.waterlogging.image,
+          coordinates: [[w, n], [e, n], [e, s], [w, s]],
+        });
+        map.addLayer({ id: 'waterlogging-layer', type: 'raster', source: 'waterlogging', paint: { 'raster-opacity': 0.6 } });
+      }
 
       try {
         const waterways = await (await fetch('/data/waterways.geojson')).json();
@@ -5998,6 +6052,30 @@ export default function PlanWorkspace() {
           'circle-stroke-color': '#ffffff',
         },
       });
+
+      // Keep the choices made on the map page: a layer switched off there
+      // stays off here.
+      let shown = {};
+      try { shown = JSON.parse(sessionStorage.getItem('mohafiz_layers')) || {}; } catch { shown = {}; }
+      const hide = function (ids) {
+        ids.forEach(function (id) {
+          if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', 'none');
+        });
+      };
+      if (shown.buildings === false) hide(['buildings-3d']);
+      if (shown.water === false) hide(['waterways-line', 'waterways-label']);
+      if (shown.studyArea === false) hide(['modeled-area-outline']);
+      if (shown.cutRoads === false) hide(['flooded-roads-layer', 'flooded-roads-hit']);
+      if (shown.drainageRisk === false) hide(['plan-drainage-risk-fill', 'plan-drainage-risk-outline']);
+      if (shown.lowPoints === false) hide(['plan-road-low-points-sag', 'plan-road-low-points-underpass']);
+      const facilityShown = ['any'];
+      if (shown.hospitals !== false) facilityShown.push(['==', ['get', 'amenity'], 'hospital']);
+      if (shown.shelters !== false) facilityShown.push(['!=', ['get', 'amenity'], 'hospital']);
+      map.setFilter('affected-facilities-layer', facilityShown);
+
+      // Risk zones and road low points are cut down to the flooded cells, and
+      // flooded buildings are highlighted.
+      showOnlyFlooded(map);
 
       map.on('click', 'affected-facilities-layer', function (ev) {
         const p = ev.features[0].properties;
@@ -6311,7 +6389,7 @@ export default function PlanWorkspace() {
         map.getCanvas().style.cursor = '';
       });
 
-      map.on('click', function (ev) {
+      map.on('click', async function (ev) {
         const toolKey = activeToolRef.current;
 
         if (typeof window !== 'undefined' && window.__mohafizDebugMarkers) {
@@ -6367,6 +6445,40 @@ export default function PlanWorkspace() {
             setTimeout(function () { setToolError(null); }, 3500);
             if (effectiveToolDef.targetType === 'embankment') setPendingAction(null);
             return;
+          }
+
+          // Prevention measures are also checked against the nullah's
+          // capacity and the land at that point.
+          if (planTypeRef.current === 'prevention' && !isLegacyCustom && !customActionDef) {
+            let site = null;
+            try {
+              const res = await fetch(API_URL + '/prevention/site-check', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  action_type: effectiveToolDef.key,
+                  lat: result.payload.lat,
+                  lon: result.payload.lng,
+                  water_level_m: scenario.water_level_m,
+                }),
+              });
+              if (res.ok) site = await res.json();
+            } catch (err) {
+              console.error('site check failed', err);
+            }
+            if (!site) {
+              setToolError('Could not check this spot — is the backend running?');
+              setTimeout(function () { setToolError(null); }, 4500);
+              return;
+            }
+            if (!site.ok) {
+              setToolError(site.reason + '.');
+              setTimeout(function () { setToolError(null); }, 9000);
+              return;
+            }
+            result.payload.siteFacts = site.facts;
+            result.payload.siteRoomM = site.room_m;
+            result.payload.siteMaxWidthM = site.max_width_m;
           }
 
           // Custom action: carry user's text into the marker
@@ -7121,6 +7233,25 @@ export default function PlanWorkspace() {
     const params = {};
     if (toolDef && toolDef.formFields) {
       toolDef.formFields.forEach(function (f) { params[f.key] = forms[f.key]; });
+    }
+
+    // The chosen size has to fit in the free space measured at this spot.
+    const room = pendingAction.siteRoomM;
+    let tooBig = null;
+    if (room != null && toolDef && toolDef.key === 'greenBuffer' && Number(params.bufferWidth || 10) > 2 * room) {
+      tooBig = 'Only about ' + Math.floor(2 * room) + ' m of width is free here — choose a narrower buffer.';
+    }
+    if (room != null && toolDef && toolDef.key === 'retentionPond' && Number(params.area || 10000) > Math.PI * room * room) {
+      tooBig = 'Only about ' + Math.floor(Math.PI * room * room).toLocaleString() + ' m² is free here — choose a smaller pond.';
+    }
+    const maxWidth = pendingAction.siteMaxWidthM;
+    if (maxWidth != null && toolDef && toolDef.key === 'widenChannel' && Number(params.newWidth || 15) > maxWidth) {
+      tooBig = 'Only about ' + Math.floor(maxWidth) + ' m is available between the buildings/roads here — enter a smaller width.';
+    }
+    if (tooBig) {
+      setToolError(tooBig);
+      setTimeout(function () { setToolError(null); }, 9000);
+      return;
     }
 
     const effectiveDef = toolDef || CUSTOM_ACTION_TOOL;
@@ -8574,6 +8705,12 @@ export default function PlanWorkspace() {
               <div style={{ fontSize: 10.5, color: '#64748b', marginBottom: 10 }}>
                 {contextLine}
               </div>
+            )}
+
+            {pendingAction.siteFacts && pendingAction.siteFacts.length > 0 && (
+              <ul style={{ margin: '0 0 10px', padding: '6px 8px 6px 22px', borderRadius: 8, background: '#f0fdf4', color: '#166534', fontSize: 10.5, lineHeight: 1.5 }}>
+                {pendingAction.siteFacts.map(function (fact, i) { return <li key={i}>{fact}</li>; })}
+              </ul>
             )}
 
             {summaryLines && summaryLines.length > 0 && (

@@ -628,7 +628,25 @@ export default function FloodMap() {
     );
   }
 
+  // Rain ponding in low ground (purple), an estimate kept apart from the
+  // nullah flood.
+  function applyWaterlogging(result) {
+    const map = mapRef.current;
+    if (!map || !map.style) return;
+    if (map.getLayer('waterlogging-layer')) map.removeLayer('waterlogging-layer');
+    if (map.getSource('waterlogging')) map.removeSource('waterlogging');
+    const image = result && result.waterlogging && result.waterlogging.image;
+    if (!image) return;
+    const [west, south, east, north] = result.flood_image_bounds;
+    map.addSource('waterlogging', {
+      type: 'image', url: image,
+      coordinates: [[west, north], [east, north], [east, south], [west, south]],
+    });
+    map.addLayer({ id: 'waterlogging-layer', type: 'raster', source: 'waterlogging', paint: { 'raster-opacity': 0.8 } }, 'study-area-fill');
+  }
+
   async function animateFlood(data) {
+    applyWaterlogging(null);
     for (const frame of data.frames) {
       if (cancelledRef.current) return;
       applyFrame(frame, data.flood_image_bounds);
@@ -636,6 +654,7 @@ export default function FloodMap() {
     }
     if (cancelledRef.current) return;
     applyFinalRoads(data);
+    applyWaterlogging(data);
   }
 
   // Rainfall severity is still validated on the backend as a PMD/FFD
@@ -1125,6 +1144,14 @@ export default function FloodMap() {
             </div>
           </div>
         )}
+        {floodResult && floodResult.waterlogging && floodResult.waterlogging.cells > 0 && (
+          <div style={{ marginTop: '8px', background: '#faf5ff', borderRadius: '12px', padding: '10px', fontSize: '11px', lineHeight: 1.5, color: '#6b21a8' }}>
+            <b>Purple: possible rain waterlogging (estimate)</b><br />
+            {floodResult.waterlogging.area_ha} ha of low ground, {floodResult.waterlogging.building_count} mapped buildings.
+            Assumes street drains carry {floodResult.waterlogging.drain_mm_per_hr} mm/hr. Not included in the figures above.
+          </div>
+        )}
+
         {floodResult && floodResult.severity > 0 && floodResult.flooded_percent === 0 && (() => {
           const lai = floodResult.frames?.[floodResult.frames.length - 1]?.nullahs?.['Lai Nullah'];
           return lai ? (
@@ -1158,6 +1185,8 @@ export default function FloodMap() {
               sessionStorage.setItem('mohafiz_scenario', JSON.stringify(
                 Object.assign({}, floodResult, sentParamsRef.current ? { params: sentParamsRef.current } : {})
               ));
+              // The plan map hides whatever is switched off here.
+              sessionStorage.setItem('mohafiz_layers', JSON.stringify(layers));
               router.push('/plan');
             }}
             style={{

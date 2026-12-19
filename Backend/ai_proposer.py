@@ -18,6 +18,7 @@ import flood_engine
 import road_flooding
 import prevention_constants as C
 import prevention_validation as V
+import site_check
 import ai_candidates as AC
 import ai_llm
 import prevention_coverage as PCOV
@@ -789,6 +790,18 @@ def run_prevention_proposer(priority_zones, cause_type, elevation, dem_bounds, w
             # that comes back is several real structures whose combined
             # impact is visible in the comparison panel.
             for cand, params, res in accepted_batch:
+                # Same capacity and land checks a manual click faces.
+                site = site_check.check(action_type, cand["lon"], cand["lat"], water_level_m)
+                room = site.get("room_m")
+                if room is not None and params:
+                    if "bufferWidth" in params and float(params["bufferWidth"]) > 2 * room:
+                        site = {"ok": False, "reason": f"Only about {2 * room:.0f} m of width is free there"}
+                    elif "area" in params and float(params["area"]) > 3.14159 * room * room:
+                        site = {"ok": False, "reason": f"Only about {3.14159 * room * room:,.0f} m² is free there"}
+                if not site["ok"]:
+                    trace.append({"event": "rejected", "zone_index": zone_index,
+                                  "action_type": action_type, "reason": site["reason"]})
+                    continue
                 impact = compute_real_impact(
                     action_type, cand, params, elevation, dem_bounds,
                     water_level_m, waterways_geojson, before_stats, before_roads,

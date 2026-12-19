@@ -105,6 +105,9 @@ def main(roads_path):
         if name == "buildings":
             tag_buildings(data)
         if name == "waterways":
+            # The planner snaps clicks to this layer and only understands lines.
+            data["features"] = [f for f in data["features"]
+                                if f["geometry"]["type"] == "LineString"]
             tag_waterways(data)
         write(name, data)
     G = ox.truncate.truncate_graph_bbox(ox.load_graphml(roads_path), WINDOW)
