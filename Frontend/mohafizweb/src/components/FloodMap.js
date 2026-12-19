@@ -4,13 +4,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
+import { nullahPopupHTML, buildingStormLimit } from './nullahCapacity';
 
 // Our locked, TESTED study area — Nullah Leh / Korang Nullah corridor
 const BBOX = {
   north: 33.7350,
-  south: 33.6700,
-  east: 73.0850,
-  west: 73.0100,
+  south: 33.5900,
+  east: 73.1000,
+  west: 73.0000,
 };
 
 // A ~10km buffer around the study area, so judges can see real surrounding
@@ -24,7 +25,7 @@ const CONTEXT_BBOX = {
 
 const TARGET_VIEW = {
   center: [(BBOX.east + BBOX.west) / 2, (BBOX.north + BBOX.south) / 2],
-  zoom: 15,
+  zoom: 13,
   pitch: 55,
   bearing: -20,
 };
@@ -64,12 +65,17 @@ const CAUSES = [
     emoji: '🌊',
     color: '#06B6D4',
     colorLight: '#CFFAFE',
-    fields: [{ key: 'bank_rise_m', label: 'Overflow depth', unit: 'meters', min: 0.1, max: 5, step: 0.1,
-      helperText: function(v) {
-        if (v <= 0.5) return 'Water begins overtopping the river bank';
-        if (v <= 2) return 'Significant overflow';
-        return 'Major river flooding';
-      } }],
+    fields: [
+      { key: 'nullah', label: 'Which nullah is overflowing?', options: [
+        ['lai', 'Lai Nullah'], ['saidpur', 'Saidpur Kas'], ['tenawali', 'Tenawali Kas'],
+        ['bedarawali', 'Bedarawali Kas'], ['nikki_lai', 'Nikki Lai'], ['pir_wadhai', 'Pir Wadhai Kas'],
+        ['dhok_ratta', 'Dhok Ratta Nullah'], ['chiragh_din', 'Dhok Chiragh Din'], ['all', 'All named nullahs'],
+      ] },
+      { key: 'bank_rise_m', label: 'Water above the banks', unit: 'm', min: 0.1, max: 3, step: 0.1,
+        helperText: function(v) {
+          return 'On Lai at Gawal Mandi this is about gauge ' + Math.round(18 + v / 0.3048) + ' ft';
+        } },
+    ],
   },
   {
     key: 'drainage_failure',
@@ -78,18 +84,23 @@ const CAUSES = [
     color: '#F59E0B',
     colorLight: '#FEF3C7',
     fields: [
-      { key: 'rainfall_mm', label: 'Rainfall', unit: 'mm', min: 0, max: 150, step: 5,
-        helperText: function(v) {
-          if (v <= 20) return 'Light rainfall on compromised drains';
-          if (v <= 60) return 'Moderate rainfall adding to drain load';
-          return 'Heavy rainfall overwhelming drains';
+      { key: 'nullah', label: 'Which nullah is blocked?', options: [
+        ['all', 'All nullahs'], ['lai', 'Lai Nullah'], ['saidpur', 'Saidpur Kas'],
+        ['tenawali', 'Tenawali Kas'], ['bedarawali', 'Bedarawali Kas'], ['nikki_lai', 'Nikki Lai'],
+        ['pir_wadhai', 'Pir Wadhai Kas'], ['dhok_ratta', 'Dhok Ratta Nullah'],
+        ['chiragh_din', 'Dhok Chiragh Din'],
+      ] },
+      { key: 'rainfall_mm', label: 'Total rainfall', unit: 'mm', min: 0, max: 450, step: 5,
+        helperText: function() {
+          return 'All the rain of the storm, not per hour';
         } },
-      { key: 'drainage_capacity_pct', label: 'Drainage capacity lost', unit: '%', min: 20, max: 100, step: 5,
+      { key: 'duration_hr', label: 'Duration', unit: 'hours', min: 1, max: 24, step: 0.5,
+        helperText: function() {
+          return 'How long that rain takes to fall';
+        } },
+      { key: 'drainage_capacity_pct', label: 'Nullah capacity blocked', unit: '%', min: 0, max: 70, step: 5,
         helperText: function(v) {
-          if (v <= 30) return 'Minor drainage capacity loss';
-          if (v <= 55) return 'Major drainage capacity loss';
-          if (v <= 80) return 'Severe drainage capacity loss';
-          return 'Complete drainage failure';
+          return v === 0 ? 'Clean nullahs' : 'What-if: the chosen nullah loses ' + v + '% of its capacity';
         } },
     ],
   },
@@ -99,16 +110,13 @@ const CAUSES = [
     emoji: '🚰',
     color: '#8B5CF6',
     colorLight: '#EDE9FE',
-    fields: [{ key: 'release_intensity_pct', label: 'Release above normal', unit: '%', min: 10, max: 300, step: 5,
-      helperText: function(v) {
-        if (v <= 20) return v + '% above normal release';
-        if (v <= 100) return 'Significant surplus release';
-        return 'Emergency-level release';
-      } }],
+    fields: [],
+    note: 'No dam is on the Lai Nullah. Rawal Dam releases into the Korang River, which does not flow into this area.',
   },
 ];
 
 export default function FloodMap() {
+  const nullahFlowsRef = useRef(null);
   const mapContainer = useRef(null);
     const router = useRouter();
   const mapRef = useRef(null);
@@ -130,9 +138,9 @@ export default function FloodMap() {
   const [causeType, setCauseType] = useState('rainfall');
   const [causeParams, setCauseParams] = useState({
     rainfall: { intensity_mm_per_hr: 2, duration_hr: 1 },
-    river_overflow: { bank_rise_m: 0.1 },
-    drainage_failure: { rainfall_mm: 10, drainage_capacity_pct: 20 },
-    dam_release: { release_intensity_pct: 10 },
+    river_overflow: { nullah: 'lai', bank_rise_m: 0.5 },
+    drainage_failure: { nullah: 'all', rainfall_mm: 150, duration_hr: 3, drainage_capacity_pct: 30 },
+    dam_release: {},
   });
   const [user, setUser] = useState(null);
   const [floodLoading, setFloodLoading] = useState(false);
@@ -238,6 +246,27 @@ export default function FloodMap() {
             'text-halo-color': '#ffffff',
             'text-halo-width': 2,
           },
+        });
+
+        // Hover a nullah to see its channel capacity. The visible line is thin,
+        // so a wider transparent line catches the cursor.
+        mapRef.current.addLayer({
+          id: 'waterways-hit',
+          type: 'line',
+          source: 'waterways',
+          paint: { 'line-color': '#000000', 'line-width': 14, 'line-opacity': 0 },
+        });
+        const nullahPopup = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
+        mapRef.current.on('mousemove', 'waterways-hit', (e) => {
+          mapRef.current.getCanvas().style.cursor = 'pointer';
+          nullahPopup
+            .setLngLat(e.lngLat)
+            .setHTML(nullahPopupHTML(e.features[0].properties, nullahFlowsRef.current))
+            .addTo(mapRef.current);
+        });
+        mapRef.current.on('mouseleave', 'waterways-hit', () => {
+          mapRef.current.getCanvas().style.cursor = '';
+          nullahPopup.remove();
         });
 
         setStatus('loading buildings...');
@@ -379,6 +408,7 @@ export default function FloodMap() {
   }, []);
 
   function applyFrame(frame, bounds) {
+    nullahFlowsRef.current = frame.nullahs;
     const map = mapRef.current;
     if (!map) return;
     const [west, south, east, north] = bounds;
@@ -409,7 +439,7 @@ export default function FloodMap() {
     if (map.getLayer('buildings-3d')) {
       map.setPaintProperty('buildings-3d', 'fill-extrusion-color', [
         'case',
-        ['<=', ['coalesce', ['get', 'base_hand_m'], 9999], frame.water_level_m - 0.15],
+        ['<=', ['coalesce', ['get', 'base_flood_mm'], 9999], buildingStormLimit(frame.water_level_m)],
         '#7f1d1d',
         '#94a3b8',
       ]);
@@ -498,7 +528,7 @@ export default function FloodMap() {
   function updateParam(fieldKey, value) {
     setCauseParams((prev) => ({
       ...prev,
-      [causeType]: { ...prev[causeType], [fieldKey]: parseFloat(value) },
+      [causeType]: { ...prev[causeType], [fieldKey]: fieldKey === 'nullah' ? value : parseFloat(value) },
     }));
   }
 
@@ -531,6 +561,7 @@ export default function FloodMap() {
       setVis('shelters', next);
     } else if (key === 'water') {
       setVis('waterways-line', next);
+      setVis('waterways-hit', next);
       setVis('water-bodies-fill', next);
     } else if (key === 'greenery') {
       setVis('greenery-fill', next);
@@ -775,7 +806,23 @@ export default function FloodMap() {
         </div>
 
         <div style={{ marginBottom: '14px' }}>
-          {activeCause.fields.map((field) => (
+          {activeCause.note && (
+            <div style={{ fontSize: '12px', color: '#475569', background: '#f1f5f9', borderRadius: '10px', padding: '10px' }}>
+              {activeCause.note}
+            </div>
+          )}
+          {activeCause.fields.map((field) => field.options ? (
+            <label key={field.key} style={{ display: 'block', marginBottom: '10px', fontSize: '12px', fontWeight: 600, color: '#334155' }}>
+              {field.label}
+              <select
+                value={causeParams[causeType][field.key]}
+                onChange={(e) => updateParam(field.key, e.target.value)}
+                style={{ width: '100%', marginTop: '4px', padding: '8px', borderRadius: '8px', border: '1px solid #cbd5e1', background: 'white', color: '#0f172a' }}
+              >
+                {field.options.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+              </select>
+            </label>
+          ) : (
             <div key={field.key} style={{ marginBottom: '10px' }}>
               <div
                 style={{
@@ -868,10 +915,18 @@ export default function FloodMap() {
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#ca8a04' }}>
                 {floodResult.severity}
               </div>
-              <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>rainfall intensity</div>
+              <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>storm severity / 100</div>
             </div>
           </div>
         )}
+        {floodResult && floodResult.severity > 0 && floodResult.flooded_percent === 0 && (() => {
+          const lai = floodResult.frames?.[floodResult.frames.length - 1]?.nullahs?.['Lai Nullah'];
+          return lai ? (
+            <div style={{ marginTop: '10px', padding: '10px', borderRadius: '12px', background: '#f0fdf4', color: '#15803d', fontSize: '12px', fontWeight: 600 }}>
+              No flood: the nullahs can carry this rain. Lai Nullah flow {lai.flow} of {lai.capacity} m³/s.
+            </div>
+          ) : null;
+        })()}
         {floodResult && floodResult.severity === 0 && (
           <div
             style={{
@@ -886,7 +941,9 @@ export default function FloodMap() {
               textAlign: 'center',
             }}
           >
-            ✅ No flooding expected — this rainfall is within normal drainage capacity for this area.
+            {floodResult.cause_type === 'dam_release'
+              ? '✅ No flooding in this area from a Rawal Dam release.'
+              : '✅ No flooding expected — this rainfall is within normal drainage capacity for this area.'}
           </div>
         )}
         {floodResult && floodResult.severity > 0 && (

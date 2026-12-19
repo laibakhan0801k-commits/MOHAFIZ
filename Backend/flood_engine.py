@@ -1,72 +1,46 @@
 # -*- coding: utf-8 -*-
 """
-MOHAFIZ flood engine -- screening model on a HAND terrain.
+MOHAFIZ flood engine -- channel-capacity screening model on a HAND terrain.
 
-Each cause produces a water STAGE (metres above the drainage channel):
-  - rainfall / drainage failure: runoff volume is conserved over the
-    height-above-nearest-drainage (HAND) terrain (see terrain_hand.py)
-  - river overflow / dam release: severity 100 = 4 m stage
-A cell floods when HAND <= stage; its depth is stage - HAND.
+The scenario value called "water_level_m" throughout the app is the STORM
+LEVEL: basin rainfall in millimetres over 3 hours (JICA's design basis).
+(The field name is kept so the API and frontend keep working.)
 
-This is a simplified screening model, not a hydrodynamic forecast: no timing,
-velocity or routed inflow, and it has not been validated against an observed
-flood. Use it to compare scenarios, not to state exact depths.
+A nullah overflows only when that storm's discharge exceeds its capacity (see
+channel_model.py). A cell floods when the water standing above its channel's
+banks reaches its height above that channel (HAND); depth = stage - HAND.
+
+Screening model only: no timing or velocity. It is calibrated to the area of
+the 100-year flood from the JICA study (validate.py) and covers the Lai Nullah
+basin; other streams are shown dry.
 """
 
 import io
 import json
 import base64
 import rasterio
+from functools import lru_cache
 import numpy as np
 from PIL import Image
+
+import channel_model
 
 DEM_PATH = "elevation.tif"
 
 _elevation_cache = None
 _valid_cache = None
 _bounds_cache = None
-_channel_cache = None
-
-# Upstream cells that make a stream channel (matches waterways.geojson well).
-CHANNEL_MIN_CELLS = 200
-
-
-_raw_cache = None
-
-
-def load_raw_dem():
-    """Absolute DEM elevation in metres (NaN = no data). Only used to derive
-    the HAND terrain; flood logic never compares against absolute height."""
-    global _raw_cache
-    if _raw_cache is None:
-        with rasterio.open(DEM_PATH) as src:
-            elevation = src.read(1).astype(float)
-            nodata = src.nodata
-            _raw_cache = np.where(elevation == nodata, np.nan, elevation)
-    return _raw_cache
 
 
 def load_dem():
     """
-    The terrain every flood calculation runs on: HEIGHT ABOVE NEAREST
-    DRAINAGE (HAND), in metres, NaN = no data. 0 = on the stream channel.
-
-    A "water level" anywhere in this engine is therefore a STAGE: metres of
-    water above the channel. A cell floods when its HAND <= stage and its
-    depth is stage - HAND. See terrain_hand.py for why (the old flat absolute
-    water level collected every scenario in the DEM's south-edge outlet and
-    produced 10-30 m depths).
+    Returns (hand, valid): height of each cell above the channel it drains to,
+    in metres (NaN = no data), and the same values as a flat array.
     """
-    global _elevation_cache, _valid_cache, _channel_cache
+    global _elevation_cache, _valid_cache
     if _elevation_cache is None:
-        import terrain_hand
-        # The DEM is stored in whole metres, which makes HAND jump in 1 m
-        # steps (0% -> 10% flooded at the first centimetre). A 3x3 mean
-        # removes that quantisation; it is well inside the DEM's own error.
-        raw = terrain_hand.smooth(load_raw_dem())
-        hand, channel, _ = terrain_hand.compute_hand(raw, min_cells=CHANNEL_MIN_CELLS)
+        hand = channel_model.data()["hand"].astype(float)
         _elevation_cache = hand
-        _channel_cache = channel
         _valid_cache = hand[~np.isnan(hand)]
     return _elevation_cache, _valid_cache
 
@@ -86,114 +60,77 @@ def get_dem_bounds():
 PIXEL_AREA_M2 = 795.5
 
 
-def get_catchment_area_m2():
-    """Total real ground area covered by valid DEM pixels, in square meters."""
-    _, valid = load_dem()
-    return len(valid) * PIXEL_AREA_M2
+MAX_LEVEL_MM = 330
+# Basin upstream of Kattarian Bridge: stored water is spread over this area.
+_BASIN_AREA_M2 = 147.9e6
 
 
-def volume_stored_below(level_m: float) -> float:
-    """
-    How much water (cubic meters) the terrain can physically hold below a
-    given elevation. This is the sum of water depth over every pixel that
-    sits below that level, times each pixel's real ground area.
-    """
-    _, valid = load_dem()
-    depths = np.maximum(0, level_m - valid)
-    return float(np.sum(depths) * PIXEL_AREA_M2)
+@lru_cache(maxsize=64)
+def _stage_cached(level_mm: float):
+    d = channel_model.data()
+    if level_mm >= channel_model.RIVER:
+        stage = channel_model.river_stage_grid(*channel_model.split_river(level_mm))
+    else:
+        rain_mm, code, remaining = channel_model.split_level(level_mm)
+        share = channel_model.remaining_per_cell(code, remaining) if code else 1.0
+        stage = channel_model.stage_grid(rain_mm, remaining=share)
+    in_basin = (d["drain"] >= 0) & d["in_basin"][np.maximum(d["drain"], 0)]
+    stage = np.where(in_basin, stage, 0.0)
+    stage.setflags(write=False)
+    return stage
 
 
-def water_level_from_volume(runoff_volume_m3: float) -> float:
-    """
-    VOLUME-CONSERVING FLOOD MODEL.
-
-    Instead of arbitrarily raising water to a percentile of terrain, this
-    finds the water level at which the terrain's real storage capacity
-    equals the actual volume of runoff produced. This is conservation of
-    mass - the same principle real hydrological models use.
-
-    Fixes the earlier bug where the model reported absurd water depths
-    (30m+) because it never checked whether enough water actually existed
-    to fill the basin to that height.
-
-    Uses binary search since storage capacity rises non-linearly with
-    elevation (wider basins hold disproportionately more water).
-    """
-    _, valid = load_dem()
-
-    if runoff_volume_m3 <= 0:
-        return float(np.min(valid)) - 1.0
-
-    lo = float(np.min(valid))
-    hi = float(np.max(valid))
-
-    for _ in range(60):
-        mid = (lo + hi) / 2
-        if volume_stored_below(mid) < runoff_volume_m3:
-            lo = mid
-        else:
-            hi = mid
-
-    return (lo + hi) / 2
+def stage_grid(water_level_m: float):
+    """Water standing above bank-full at every cell for this storm level."""
+    return _stage_cached(round(max(0.0, float(water_level_m)), 1))
 
 
-def rainfall_to_water_level(rain_mm: float, runoff_coefficient: float = 0.6) -> float:
-    """
-    Convert a real rainfall total (mm) into the water level it can
-    physically produce across this catchment.
-
-    runoff_coefficient reflects how much rain becomes surface runoff
-    rather than soaking into ground or being cleared by drains. 0.6 is a
-    standard value for a partly-urbanised catchment like this corridor.
-    """
-    rain_m = rain_mm / 1000
-    runoff_volume_m3 = rain_m * runoff_coefficient * get_catchment_area_m2()
-    return water_level_from_volume(runoff_volume_m3)
+def reduce_level(water_level_m: float, stored_m3: float = 0.0,
+                 runoff_coefficient: float = 0.6) -> float:
+    """Storm level left after storage and runoff-reducing measures."""
+    if water_level_m >= channel_model.RIVER:
+        # Stored water is taken off the flooded area; runoff measures do not
+        # apply to water that is already in the river.
+        hand, _ = load_dem()
+        wet_m2 = np.count_nonzero(hand <= flood_limit(water_level_m)) * PIXEL_AREA_M2
+        if not wet_m2 or not stored_m3:
+            return water_level_m
+        height, code = channel_model.split_river(water_level_m)
+        lower = max(0.0, height - stored_m3 / wet_m2)
+        return float(water_level_m - round(height * 100) + round(lower * 100))
+    rain_mm = channel_model.split_level(water_level_m)[0]
+    level = rain_mm * (runoff_coefficient / 0.6)
+    level -= stored_m3 / (0.6 * _BASIN_AREA_M2) * 1000
+    return water_level_m - rain_mm + max(0.0, level)
 
 
 def compute_depth_stats(water_level_m: float):
-    """
-    Returns realistic depth figures over the ACTUALLY flooded area,
-    not the single deepest channel point (which was misleading users).
-    """
-    _, valid = load_dem()
-    flooded_cells = valid[valid <= flood_limit(water_level_m)]
+    """Average and maximum depth over the flooded cells only."""
+    hand, _ = load_dem()
+    return compute_depth_stats_on_array(hand, water_level_m)
 
-    if len(flooded_cells) == 0:
-        return {"avg_depth_m": 0.0, "max_depth_m": 0.0}
-
-    depths = water_level_m - flooded_cells
-    return {
-        "avg_depth_m": round(float(np.mean(depths)), 2),
-        "max_depth_m": round(float(np.max(depths)), 2),
-    }
-
-
-MAX_STAGE_M = 4.0
 
 # Water shallower than this is not counted as flooding. A few centimetres is
 # inside the DEM's own error and does not cut a road or enter a building.
 MIN_FLOOD_DEPTH_M = 0.15
 
 
-def flood_limit(water_level_m: float) -> float:
-    """Highest HAND value that counts as flooded at this stage."""
-    return water_level_m - MIN_FLOOD_DEPTH_M
+def flood_limit(water_level_m: float):
+    """Per-cell grid: highest HAND value that counts as flooded."""
+    return stage_grid(water_level_m) - MIN_FLOOD_DEPTH_M
 
 
 def severity_to_water_level(severity: float) -> float:
     """
-    River overflow and dam release have no rainfall volume, so severity is
-    mapped straight to a channel STAGE (metres above the normal water
-    surface). Severity 100 = 4 m, which is exactly how river_overflow_severity
-    is calibrated (MAX_REALISTIC_RISE_M = 4), so a 2 m bank rise gives the
-    same stage as before -- but now it means a real 2 m of water above the
-    channel, not a percentile of the terrain.
+    River overflow and dam release have no rainfall, so severity is mapped to
+    an equivalent storm: just above the first overflow (105 mm, about a 5-year
+    storm) up to 260 mm (100-year) at severity 100. This mapping is an
+    assumption, not calibrated.
     """
     severity = max(0, min(100, severity))
     if severity <= 0:
-        return -1.0
-    return round((severity / 100) * MAX_STAGE_M, 3)
+        return 0.0
+    return round(105 + 1.55 * severity, 1)
 
 
 def rainfall_severity(intensity_mm_per_hr: float, duration_hr: float, runoff_coefficient: float = 0.6) -> float:
@@ -435,7 +372,7 @@ def list_affected_facilities(water_level_m: float, limit: int = 25):
             continue
         lon, lat = c
         elev = sample_elevation_from_array(hand, bounds, lon, lat)
-        if not np.isnan(elev) and elev <= flood_limit(water_level_m):
+        if elev <= sample_elevation_from_array(flood_limit(water_level_m), bounds, lon, lat):
             props = feature["properties"]
             affected.append({
                 "name": props.get("name") or "Unnamed",
@@ -548,7 +485,7 @@ def compute_depth_grid(water_level_m: float):
     terrain, 0.0 where dry, and np.nan where the DEM has no data.
     """
     elevation, _ = load_dem()
-    depth = water_level_m - elevation
+    depth = stage_grid(water_level_m) - elevation
     depth = np.where(np.isnan(elevation), np.nan, np.where(depth >= MIN_FLOOD_DEPTH_M, depth, 0.0))
 
     west, south, east, north = get_dem_bounds()
@@ -771,7 +708,7 @@ def count_affected_buildings_on_array(elevation_array, dem_bounds,
             continue
         lon, lat = centroid
         elev = sample_elevation_from_array(elevation_array, dem_bounds, lon, lat)
-        if not np.isnan(elev) and elev > -1000 and elev <= flood_limit(water_level_m):
+        if elev <= sample_elevation_from_array(flood_limit(water_level_m), dem_bounds, lon, lat):
             count += 1
     return count
 
@@ -782,11 +719,10 @@ def count_affected_buildings_on_array(elevation_array, dem_bounds,
 def compute_depth_stats_on_array(elevation_array, water_level_m):
     """Array variant of compute_depth_stats — works on any elevation
     array including modified terrain."""
-    valid = elevation_array[~np.isnan(elevation_array)]
-    flooded = valid[valid <= flood_limit(water_level_m)]
-    if len(flooded) == 0:
+    mask = elevation_array <= flood_limit(water_level_m)   # NaN -> False
+    if not mask.any():
         return {"avg_depth_m": 0.0, "max_depth_m": 0.0}
-    depths = water_level_m - flooded
+    depths = (stage_grid(water_level_m) - elevation_array)[mask]
     return {
         "avg_depth_m": round(float(np.mean(depths)), 2),
         "max_depth_m": round(float(np.max(depths)), 2),

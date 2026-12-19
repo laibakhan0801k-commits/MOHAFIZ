@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import * as turf from '@turf/turf';
+import { levelText, buildingStormLimit } from './nullahCapacity';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8002';
 
@@ -3132,7 +3133,7 @@ export default function PlanWorkspace() {
           paint: {
             'fill-extrusion-color': [
               'case',
-              ['<=', ['coalesce', ['get', 'base_hand_m'], 9999], scenario.water_level_m - 0.15],
+              ['<=', ['coalesce', ['get', 'base_flood_mm'], 9999], buildingStormLimit(scenario.water_level_m)],
               '#7f1d1d',
               '#94a3b8',
             ],
@@ -4745,15 +4746,15 @@ export default function PlanWorkspace() {
             title: '❌ No safe route currently exists to ' + routeInfo.hospitalName,
             body: routeInfo.unreachableReason === 'no_road_connection'
               ? 'There is no road connection between the start point and that location at all.'
-              : 'Every road route to that location crosses water at the current level (' + routeInfo.waterLevelM + 'm). It is cut off.',
+              : 'Every road route to that location crosses water at the current level (' + levelText(routeInfo.waterLevelM) + '). It is cut off.',
           };
         } else if (routeIsStale) {
           alert = {
             bg: '#92400e', border: '#f59e0b',
             title: '⚠️ This route is out of date',
             body: scenarioDrift
-              ? 'The simulation has been re-run since this plan was opened (water level is now ' + scenarioDrift.waterLevelM + 'm, this route was calculated at ' + routeGeo.waterLevelM + 'm). The route drawn on the map is greyed out and must not be treated as safe. Re-open the Response Plan from the map to use the new simulation.'
-              : 'This route was calculated at ' + routeGeo.waterLevelM + 'm, but the current simulation is at ' + scenario.water_level_m + 'm. Recalculate before using it.',
+              ? 'The simulation has been re-run since this plan was opened (storm is now ' + levelText(scenarioDrift.waterLevelM) + ', this route was calculated at ' + levelText(routeGeo.waterLevelM) + '). The route drawn on the map is greyed out and must not be treated as safe. Re-open the Response Plan from the map to use the new simulation.'
+              : 'This route was calculated for ' + levelText(routeGeo.waterLevelM) + ', but the current simulation is ' + levelText(scenario.water_level_m) + '. Recalculate before using it.',
           };
         }
         if (!alert) return null;
@@ -4827,7 +4828,7 @@ export default function PlanWorkspace() {
         var summaryLines = null;
         if (pendingAction.planType === 'response') {
           contextLine = 'Checked against the live ' + scenarioLabel(scenario) +
-            ' simulation · water level ' + scenario.water_level_m + 'm';
+            ' simulation · ' + levelText(scenario.water_level_m);
           if (toolDef.computeSummary) {
             summaryLines = toolDef.computeSummary(pendingAction, forms, buildGeoData());
           }
@@ -5012,7 +5013,7 @@ export default function PlanWorkspace() {
           } else {
             tone = {
               bg: '#f0fdf4', border: '#bbf7d0', color: '#166534',
-              text: '✅ Checking against the live simulation — water level ' + scenario.water_level_m + 'm, depths sampled on a ' +
+              text: '✅ Checking against the live simulation — ' + levelText(scenario.water_level_m) + ', depths sampled on a ' +
                 Math.round(floodGridRef.current ? floodGridRef.current.cell_width_m : 0) + '×' +
                 Math.round(floodGridRef.current ? floodGridRef.current.cell_height_m : 0) + 'm grid.',
             };
@@ -5144,7 +5145,7 @@ export default function PlanWorkspace() {
               )}
               {unreachableHospitals.length === 0 && uncheckedHospitals.length === 0 && (
                 <div style={{ marginTop: 6, padding: 8, borderRadius: 9, fontSize: 11, fontWeight: 600, background: '#f0fdf4', color: '#16a34a' }}>
-                  ✅ All {hospitalCount} hospitals reachable at {scenario.water_level_m}m
+                  ✅ All {hospitalCount} hospitals reachable at {levelText(scenario.water_level_m)}
                 </div>
               )}
             </div>
@@ -5187,7 +5188,7 @@ export default function PlanWorkspace() {
                 {!routeInfo.reachable && '❌ No safe route — that location is cut off by this flood'}
               </div>
               <div style={{ marginTop: 4, fontSize: 9.5, color: '#94a3b8' }}>
-                calculated at water level {routeInfo.waterLevelM}m
+                calculated for {levelText(routeInfo.waterLevelM)}
               </div>
             </div>
           )}
@@ -5822,7 +5823,7 @@ export default function PlanWorkspace() {
               }}>
                 <span style={{ fontSize: 13 }}>💧</span>
                 <div>
-                  <span style={{ fontWeight: 800 }}>Water level lowered by {preventionResult.difference.water_level_saved_m}m</span>
+                  <span style={{ fontWeight: 800 }}>Flood load reduced by {preventionResult.difference.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm of water' : 'mm of rain'}</span>
                   <span style={{ color: '#3b82f6', marginLeft: 6 }}>—</span>
                   <span style={{ marginLeft: 6 }}>
                     <span style={{ fontWeight: 700 }}>{Number(preventionResult.difference.volume_stored_m3).toLocaleString()} m³</span> intercepted before it reaches the floodplain
@@ -5973,7 +5974,7 @@ export default function PlanWorkspace() {
               }}>
                 <div style={{ textAlign: 'center', flex: 1 }}>
                   <div style={{ fontSize: 22, fontWeight: 900, color: '#1d4ed8', lineHeight: 1 }}>
-                    -{breakdownResult.total_effect.water_level_saved_m}m
+                    -{breakdownResult.total_effect.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm' : 'mm'}
                   </div>
                   <div style={{ fontSize: 10, color: '#1e3a8a', fontWeight: 700, marginTop: 4 }}>Water Level Lowered</div>
                 </div>
@@ -6051,7 +6052,7 @@ export default function PlanWorkspace() {
                         )}
                         {row.volume_stored_m3 > 0 && (
                           <div style={{ fontSize: 9, color: '#2563eb', marginTop: 2 }}>
-                            💧 {Number(row.volume_stored_m3).toLocaleString()} m³ intercepted · -{row.water_level_saved_m}m water level
+                            💧 {Number(row.volume_stored_m3).toLocaleString()} m³ intercepted · -{row.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm of water' : 'mm of rain'}
                           </div>
                         )}
                       </td>

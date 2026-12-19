@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 
 from database import SessionLocal, User, Scenario
 import flood_engine
+import channel_model
 import road_flooding
 import routing
 
@@ -116,50 +117,32 @@ FRAME_COUNT = 6
 @app.post("/flood")
 def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
     try:
-        if request.cause_type == "rainfall":
-            severity = flood_engine.rainfall_severity(**request.params)
-        elif request.cause_type == "river_overflow":
-            severity = flood_engine.river_overflow_severity(**request.params)
-        elif request.cause_type == "drainage_failure":
-            severity = flood_engine.drainage_failure_severity(**request.params)
-        elif request.cause_type == "dam_release":
-            severity = flood_engine.dam_release_severity(**request.params)
-        else:
-            raise HTTPException(status_code=400, detail="Unknown cause_type")
+        severity, target_level = _resolve_water_level(request.cause_type, request.params)
 
-        # Rainfall and drainage failure have a REAL water volume, so they use
-        # the volume-conserving model. River overflow and dam release describe
-        # a water LEVEL directly, so they keep the percentile mapping.
-        if request.cause_type == "rainfall":
-            raw_rain_mm = request.params["intensity_mm_per_hr"] * request.params["duration_hr"]
-            use_volume_model = True
-        elif request.cause_type == "drainage_failure":
-            raw_rain_mm = 4 + request.params["rainfall_mm"]
-            use_volume_model = True
-        else:
-            raw_rain_mm = 0
-            use_volume_model = False
-
-        start_severity = max(3, severity * 0.15) if severity > 0 else 0
-        frame_severities = [
-            start_severity + (severity - start_severity) * (i / (FRAME_COUNT - 1))
-            for i in range(FRAME_COUNT)
-        ]
-
+        # The storm builds up: nothing spills until a nullah is over capacity.
+        rain_mm, code, _ = channel_model.split_level(target_level)
+        remaining = _remaining_capacity(request.cause_type, request.params)
         frames = []
-        for s in frame_severities:
-            if use_volume_model and severity > 0:
-                frame_rain_mm = raw_rain_mm * (s / severity)
-                wl = flood_engine.rainfall_to_water_level(frame_rain_mm)
+        for i in range(FRAME_COUNT):
+            share = 0.4 + 0.6 * i / (FRAME_COUNT - 1)
+            wl = target_level - rain_mm + rain_mm * share     # only rain builds up
+            if target_level >= channel_model.RIVER:           # the river rises
+                height, river_code = channel_model.split_river(target_level)
+                wl = channel_model.river_level(height * share, next(
+                    k for k, (c, _) in channel_model.NULLAHS.items() if c == river_code))
+                flows = channel_model.river_report(height * share, river_code)
+            elif request.cause_type == "dam_release":
+                flows = {}                                    # no rain involved
             else:
-                wl = flood_engine.severity_to_water_level(s)
+                flows = channel_model.nullah_flows(rain_mm * share, remaining, code)
             mask, stats = flood_engine.compute_flood_extent(wl)
             img = flood_engine.render_flood_png_base64(mask)
             frames.append({
-                "severity": round(s, 1),
-                "water_level_m": round(wl, 2),
+                "severity": round(severity * share, 1),
+                "water_level_m": round(wl, 1),
                 "flooded_percent": stats["flooded_percent"],
                 "flood_image": img,
+                "nullahs": flows,
             })
 
         final = frames[-1]
@@ -193,7 +176,6 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
             "water_level_m": water_level_m,
             "avg_depth_m": flood_engine.compute_depth_stats(water_level_m)["avg_depth_m"],
             "max_depth_m": flood_engine.compute_depth_stats(water_level_m)["max_depth_m"],
-            "water_depth_m": round(max(0, water_level_m - float(flood_engine.load_dem()[1].min())), 1),
             "flooded_percent": final["flooded_percent"],
             "flood_image": final["flood_image"],
             "flood_image_bounds": [west, south, east, north],
@@ -342,26 +324,59 @@ def flood_depth_grid(request: FloodDepthGridRequest):
 # ---------------------------------------------------------------------
 import math as _math
 
-def _resolve_water_level(cause_type, params, runoff_coefficient=0.6):
-    """Shared dispatch: cause_type + params → (severity, water_level_m).
+def _remaining_capacity(cause_type, params):
+    """Share of nullah capacity still working (1 = clean)."""
+    if cause_type != "drainage_failure":
+        return 1.0
+    return max(0.3, min(1.0, params["drainage_capacity_pct"] / 100))
+
+
+def _resolve_water_level(cause_type, params):
+    """cause_type + params -> (severity 0-100, storm level in mm per 3 h).
     Used by both /flood and /prevention/simulate so they stay identical."""
     if cause_type == "rainfall":
         severity = flood_engine.rainfall_severity(**params)
-        raw_rain_mm = params["intensity_mm_per_hr"] * params["duration_hr"]
-        water_level = flood_engine.rainfall_to_water_level(raw_rain_mm, runoff_coefficient) if severity > 0 else float(flood_engine.load_dem()[1].min()) - 1.0
+        level = channel_model.storm_level(
+            params["intensity_mm_per_hr"] * params["duration_hr"], params["duration_hr"])
+        # Score against the 100-year storm (260 mm in 3 h), so the number on
+        # screen matches what the nullahs actually see.
+        if severity > 0:
+            severity = min(100, level / 2.6)
     elif cause_type == "drainage_failure":
-        severity = flood_engine.drainage_failure_severity(**params)
-        raw_rain_mm = 4 + params["rainfall_mm"]
-        water_level = flood_engine.rainfall_to_water_level(raw_rain_mm, runoff_coefficient) if severity > 0 else float(flood_engine.load_dem()[1].min()) - 1.0
+        # Same storm as the rainfall scenario, flowing through nullahs that
+        # have lost part of their capacity to garbage or silt.
+        duration = params.get("duration_hr", 3)
+        clean = channel_model.storm_level(params["rainfall_mm"], duration)
+        remaining = _remaining_capacity(cause_type, params)
+        nullah = params.get("nullah", "all")
+        if nullah not in channel_model.NULLAHS:
+            raise HTTPException(status_code=400, detail="Unknown nullah: " + str(nullah))
+        if nullah == "all":
+            level = channel_model.blocked_level(clean, remaining)
+        else:
+            level = clean
+        severity = min(100, level / 2.6)
     elif cause_type == "river_overflow":
-        severity = flood_engine.river_overflow_severity(**params)
-        water_level = flood_engine.severity_to_water_level(severity)
+        height = max(0.0, min(3.0, float(params["bank_rise_m"])))
+        nullah = params.get("nullah", "lai")
+        if nullah not in channel_model.NULLAHS:
+            raise HTTPException(status_code=400, detail="Unknown nullah: " + str(nullah))
+        severity = height / 3 * 100
+        return severity, channel_model.river_level(height, nullah) if height > 0 else 0.0
     elif cause_type == "dam_release":
-        severity = flood_engine.dam_release_severity(**params)
-        water_level = flood_engine.severity_to_water_level(severity)
+        # No dam lies on the Lai Nullah. Rawal Dam releases into the Korang
+        # River, which runs outside this area and does not drain into the Lai.
+        return 0, 0.0
     else:
         raise HTTPException(status_code=400, detail="Unknown cause_type: " + cause_type)
-    return severity, water_level
+    # Blocked nullahs act like a much bigger storm, so they get a higher limit.
+    limit = 700 if cause_type == "drainage_failure" else flood_engine.MAX_LEVEL_MM
+    level = min(limit, max(0.0, level)) if severity > 0 else 0.0
+    level = round(level, 1)
+    if cause_type == "drainage_failure" and level > 0:
+        level = channel_model.scenario_level(
+            level, params.get("nullah", "all"), _remaining_capacity(cause_type, params))
+    return severity, level
 
 
 class PreventionAction(BaseModel):
@@ -444,50 +459,15 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
 
     if direct_water_level_m is not None:
         wl_before = direct_water_level_m
-        capacity_meta = flood_engine.compute_capacity_gain(capacity_actions, cause_type=cause_type)
-        # Derive the before-volume from the water level, subtract structural
-        # reduction, then find the new equilibrium water level.
-        vol_before = flood_engine.volume_stored_below(wl_before)
-        vol_after = max(0.0, vol_before - structural_vol_m3)
-        if capacity_meta["applies_to_cause"]:
-            rc_after = capacity_meta["runoff_coefficient_after"]
-            vol_after = vol_after * (rc_after / 0.6)
-        wl_after = flood_engine.water_level_from_volume(vol_after) if vol_after > 0 else float(elevation.min()) - 1.0
-        severity_before = 1 if wl_before > float(elevation.min()) else 0
-        severity_after = 1 if wl_after > float(elevation.min()) else 0
     else:
         try:
-            severity_before, wl_before = _resolve_water_level(cause_type, params, 0.6)
+            _, wl_before = _resolve_water_level(cause_type, params)
         except (TypeError, KeyError):
-            severity_before, wl_before = 1, flood_engine.severity_to_water_level(50)
-        capacity_meta = flood_engine.compute_capacity_gain(capacity_actions, cause_type=cause_type)
-        if capacity_meta["applies_to_cause"]:
-            rc_after = capacity_meta["runoff_coefficient_after"]
-        else:
-            rc_after = 0.6
-        # Subtract structural volume from the before-volume, then scale by
-        # runoff coefficient change from capacity actions.
-        vol_before = flood_engine.volume_stored_below(wl_before)
-        vol_after = max(0.0, vol_before - structural_vol_m3) * (rc_after / 0.6)
-        try:
-            if vol_after <= 0:
-                severity_after = 0
-                wl_after = float(flood_engine.load_dem()[1].min()) - 1.0
-            elif cause_type in ("rainfall", "drainage_failure"):
-                wl_after = flood_engine.water_level_from_volume(vol_after)
-                severity_after = severity_before
-            else:
-                # river_overflow / dam_release: use severity path but apply
-                # structural volume reduction as a proportional water-level drop.
-                severity_after, wl_after_unmitigated = _resolve_water_level(cause_type, params, rc_after)
-                vol_unmitigated = flood_engine.volume_stored_below(wl_after_unmitigated)
-                vol_mitigated = max(0.0, vol_unmitigated - structural_vol_m3)
-                if vol_mitigated <= 0:
-                    wl_after = float(flood_engine.load_dem()[1].min()) - 1.0
-                else:
-                    wl_after = flood_engine.water_level_from_volume(vol_mitigated)
-        except (TypeError, KeyError):
-            severity_after, wl_after = 1, flood_engine.severity_to_water_level(50)
+            wl_before = flood_engine.severity_to_water_level(50)
+
+    capacity_meta = flood_engine.compute_capacity_gain(capacity_actions, cause_type=cause_type)
+    rc_after = capacity_meta["runoff_coefficient_after"] if capacity_meta["applies_to_cause"] else 0.6
+    wl_after = flood_engine.reduce_level(wl_before, structural_vol_m3, rc_after)
 
     before_mask, before_flood = flood_engine.compute_flood_extent_on_array(elevation, wl_before)
     before_roads = road_flooding.get_flooded_roads_on_array(wl_before, elevation, bounds)

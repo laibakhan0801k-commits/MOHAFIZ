@@ -95,8 +95,8 @@ export default function Home() {
 
         <div className="relative z-10 font-mono text-xs text-[#4C6079]">
           <div className="mb-1 text-[#7C8BA3]">BOUNDING BOX</div>
-          <div>N 33.7350° &nbsp; S 33.6700°</div>
-          <div>E 73.0850° &nbsp; W 73.0100°</div>
+          <div>N 33.7350° &nbsp; S 33.5900°</div>
+          <div>E 73.1000° &nbsp; W 73.0000°</div>
         </div>
       </div>
 

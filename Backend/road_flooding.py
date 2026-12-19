@@ -28,6 +28,17 @@ def load_dem_dataset():
     return _dem_cache
 
 
+def _flooded_nodes(G, hand, bounds, water_level_m):
+    import flood_engine
+
+    limit = flood_engine.flood_limit(water_level_m)
+    sample = flood_engine.sample_elevation_from_array
+    return {
+        n: sample(hand, bounds, d["x"], d["y"]) <= sample(limit, bounds, d["x"], d["y"])
+        for n, d in G.nodes(data=True)
+    }
+
+
 def get_flooded_roads(water_level_m: float):
     """
     Returns:
@@ -35,7 +46,6 @@ def get_flooded_roads(water_level_m: float):
       flooded_edges: list of (u, v, geometry as [[lon,lat], ...]) that are cut
       clear_edges: same shape, for roads still passable
     """
-    import numpy as np
     import flood_engine
 
     G = load_roads()
@@ -45,11 +55,7 @@ def get_flooded_roads(water_level_m: float):
     bounds = flood_engine.get_dem_bounds()
 
     node_ids = list(G.nodes)
-    node_flooded = {}
-    for node_id in node_ids:
-        h = flood_engine.sample_elevation_from_array(
-            hand, bounds, G.nodes[node_id]["x"], G.nodes[node_id]["y"])
-        node_flooded[node_id] = (not np.isnan(h)) and h <= flood_engine.flood_limit(water_level_m)
+    node_flooded = _flooded_nodes(G, hand, bounds, water_level_m)
 
     flooded_edges = []
     clear_edges = []
@@ -90,20 +96,12 @@ def get_flooded_roads_on_array(water_level_m, elevation_array, dem_bounds):
     against a MODIFIED elevation array instead of the real DEM file —
     lets us count roads cut BEFORE vs AFTER a prevention measure.
     """
-    import numpy as np
     import flood_engine
 
     G = load_roads()
     node_ids = list(G.nodes)
 
-    # elevation_array is NaN-encoded nodata (see flood_engine.load_dem), not
-    # the raw -32768 sentinel, so we guard with isnan rather than a floor.
-    node_flooded = {}
-    for node_id in node_ids:
-        lon = G.nodes[node_id]["x"]
-        lat = G.nodes[node_id]["y"]
-        elev = flood_engine.sample_elevation_from_array(elevation_array, dem_bounds, lon, lat)
-        node_flooded[node_id] = (not np.isnan(elev) and elev <= flood_engine.flood_limit(water_level_m))
+    node_flooded = _flooded_nodes(G, elevation_array, dem_bounds, water_level_m)
 
     flooded_edge_count = 0
     clear_edge_count = 0
