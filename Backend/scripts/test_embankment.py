@@ -5,9 +5,10 @@ import matplotlib.pyplot as plt
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import flood_engine
 from flood_engine import (
-    load_dem, get_dem_bounds, rainfall_severity, rainfall_to_water_level,
+    load_dem, get_dem_bounds, rainfall_severity, flood_limit,
     compute_flood_extent_on_array, apply_line_raise,
 )
+import channel_model
 import road_flooding
 from road_flooding import get_flooded_roads_on_array
 
@@ -21,7 +22,8 @@ duration_hr = 4
 rain_mm = intensity_mm_per_hr * duration_hr  # 80mm total
 
 severity = rainfall_severity(intensity_mm_per_hr, duration_hr)
-water_level = rainfall_to_water_level(rain_mm)
+water_level = channel_model.storm_level(rain_mm, duration_hr)
+limit = flood_limit(water_level)
 
 print(f"Scenario: {rain_mm}mm total rain -> severity={severity:.1f} (display only), water_level={water_level:.2f}m")
 
@@ -44,8 +46,9 @@ for node_id in G.nodes:
     lon = G.nodes[node_id]["x"]
     lat = G.nodes[node_id]["y"]
     elev = flood_engine.sample_elevation_from_array(elevation, bounds, lon, lat)
-    if elev > NODATA_FLOOR and elev <= water_level:
-        margin = water_level - elev
+    node_limit = flood_engine.sample_elevation_from_array(limit, bounds, lon, lat)
+    if elev > NODATA_FLOOR and elev <= node_limit:
+        margin = node_limit - elev
         candidates.append((margin, node_id, lon, lat, elev))
 
 if not candidates:

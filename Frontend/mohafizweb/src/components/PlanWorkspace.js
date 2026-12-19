@@ -1,11 +1,15 @@
-﻿'use client';
+'use client';
 
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import * as maplibregl from 'maplibre-gl';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import * as turf from '@turf/turf';
+import { deriveImpact, formatFloodPctDelta } from '@/lib/impactFormat';
+import ResponseImpactModal from '@/components/ResponseImpactModal';
 import { levelText, buildingStormLimit } from './nullahCapacity';
+import PreventionPlanPanel from '@/components/PreventionPlanPanel';
+import ResponseComparisonPanel from '@/components/ResponseComparisonPanel';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8002';
 
@@ -25,351 +29,21 @@ function filterToolsByCauseType(tools, causeType) {
 // implemented:false are shown but disabled, because a shelter or a
 // helipad placed with NO validation is worse than one you cannot place
 // yet — it looks checked when nothing checked it.
+// River Overflow's Response Plan panel — trimmed to 5 actions. Two of the
+// original 10 are merges (marked below); the other 5 (food & water
+// distribution, dewatering pump, helicopter landing zone, plus the old
+// separate close-flooded-road and traffic-diversion pins) are dropped
+// entirely, not just hidden. Their resolver functions are left in the
+// file, unused, rather than deleted, so nothing else in this file needs
+// to move.
 const RESPONSE_TOOLS = [
-  {
-    key: 'closeRoad',
-    label: 'Close flooded road',
-    emoji: '🚧',
-    color: '#dc2626',
-    kind: 'road',
-    phase: 1,
-    implemented: true,
-    targetType: 'floodedRoad',
-    hint: 'Click ON a road that is under water — rejects roads that are dry, and roads whose water is too shallow to actually stop traffic',
-    effectLabel: 'Marks the road impassable for this response plan',
-    formFields: [
-      { key: 'durationHr', label: 'Expected duration', type: 'number', optional: true, min: 1, max: 168, step: 1, unit: 'hr', default: '' },
-    ],
-    submitLabel: 'Close this road',
-    computeSummary: function (pending, forms, geoData) {
-      const rules = getResponseRules(geoData.scenario);
-      const lines = [
-        { label: 'Road', value: pending.roadName || String(pending.roadHighwayType).replace(/_/g, ' ') },
-        { label: 'Water on road', value: formatDepth(pending.depthM), tone: 'bad' },
-        { label: 'Impassable above', value: formatDepth(rules.IMPASSABLE_ROAD_DEPTH_M) },
-      ];
-      if (pending.floodedRoadIndex === null || pending.floodedRoadIndex === undefined) {
-        lines.push({ label: 'Note', value: 'Not one of the roads the simulation flagged — closed on measured depth', tone: 'warn' });
-      }
-      return lines;
-    },
-  },
-  {
-    key: 'boatLaunch',
-    label: 'Boat launch point',
-    emoji: '🛟',
-    color: '#0ea5e9',
-    kind: 'point',
-    phase: 1,
-    implemented: true,
-    targetType: 'boatLaunch',
-    hint: 'Click where rescue boats go in — needs floodwater at or beside the point AND a road close enough to get a trailer there',
-    effectLabel: 'Deployment point for boat rescue teams',
-    formFields: [
-      { key: 'boatCount', label: 'Boats available', type: 'number', optional: true, min: 1, max: 50, step: 1, unit: '', default: '' },
-    ],
-    submitLabel: 'Add launch point',
-    computeSummary: function (pending, forms, geoData) {
-      const lines = [];
-      if (pending.atWaterEdge) {
-        lines.push({ label: 'Water', value: Math.round(pending.waterDistanceM) + 'm away, ' + formatDepth(pending.maxDepthNearbyM) + ' deep' });
-      } else {
-        lines.push({ label: 'Water at point', value: formatDepth(pending.depthM) + ' deep' });
-      }
-      lines.push({
-        label: 'Road access',
-        value: (pending.roadName || String(pending.roadHighwayType).replace(/_/g, ' ')) + ', ' + Math.round(pending.roadDistanceM) + 'm',
-        tone: 'good',
-      });
-      return lines;
-    },
-  },
-  {
-    key: 'evacuationZone',
-    label: 'Priority evacuation zone',
-    emoji: '⚠️',
-    color: '#7c3aed',
-    kind: 'area',
-    phase: 1,
-    implemented: true,
-    targetType: 'evacuationZone',
-    hint: 'Click the centre of an area to evacuate first, then set its radius — the zone reports its deepest water, how many buildings it covers, and any hospital inside it',
-    effectLabel: 'Marks an area for first-priority evacuation',
-    formFields: [
-      { key: 'radiusM', label: 'Zone radius', type: 'number', min: 50, max: 2000, step: 25, unit: 'm', default: 300 },
-    ],
-    submitLabel: 'Add evacuation zone',
-    computeSummary: function (pending, forms, geoData) {
-      const radius = Number(forms.radiusM);
-      if (!radius || radius <= 0) {
-        return [{ label: 'Zone', value: 'Enter a radius above 0 to see what is inside', tone: 'warn' }];
-      }
-      const stats = computeEvacuationZoneStats(pending.lat, pending.lng, radius, geoData.scenario, geoData);
-      const lines = [];
-      if (stats.critical) {
-        lines.push({
-          label: 'PRIORITY',
-          value: 'CRITICAL — ' + stats.hospitals.length + ' hospital' + (stats.hospitals.length > 1 ? 's' : '') + ' inside: ' + stats.hospitals.join(', '),
-          tone: 'critical',
-        });
-      }
-      lines.push({
-        label: 'Max water depth',
-        value: stats.maxDepthM > 0 ? formatDepth(stats.maxDepthM) : 'no flooding in this zone',
-        tone: stats.maxDepthM > 0 ? 'bad' : 'warn',
-      });
-      lines.push({ label: 'Area flooded', value: stats.floodedPercent + '%' });
-      lines.push({ label: 'Buildings inside', value: String(stats.buildingCount) });
-      return lines;
-    },
-  },
-
-  // ---- Phase 2: safe-zone logistics ----
-  {
-    key: 'reliefCamp',
-    label: 'Relief camp / shelter',
-    emoji: '🏕️',
-    color: '#16a34a',
-    kind: 'point',
-    phase: 2,
-    implemented: true,
-    targetType: 'reliefCamp',
-    safetyNoun: 'shelter',
-    hint: 'Click ground clear of the flood — snaps onto a nearby school or community building if there is one. Clicks in or beside the water are always rejected.',
-    effectLabel: 'Shelter site for displaced families',
-    formFields: [
-      { key: 'capacity', label: 'Capacity', type: 'number', min: 1, max: 20000, step: 10, unit: 'people', default: 200 },
-    ],
-    submitLabel: 'Add shelter',
-    computeSummary: function (pending, forms, geoData) {
-      const rules = getResponseRules(geoData.scenario);
-      const lines = [];
-      if (pending.snappedFacilityName) {
-        lines.push({
-          label: 'Snapped to',
-          value: pending.snappedFacilityName + ' (' + amenityLabel(pending.snappedFacilityAmenity) + ', ' +
-            Math.round(pending.snapDistanceM) + 'm from your click)',
-          tone: 'good',
-        });
-      } else if (pending.rejectedSnapReason) {
-        lines.push({ label: 'Site', value: 'Open ground — ' + pending.rejectedSnapReason, tone: 'warn' });
-      } else {
-        lines.push({ label: 'Site', value: 'Open ground — no mapped school or shelter within ' + rules.SHELTER_SNAP_MAX_M + 'm' });
-      }
-      lines.push(floodClearanceLine(pending.nearestFloodM, rules));
-      return lines;
-    },
-  },
-  {
-    key: 'medicalPost',
-    label: 'Medical / first-aid post',
-    emoji: '🚑',
-    color: '#e11d48',
-    kind: 'point',
-    phase: 2,
-    implemented: true,
-    targetType: 'medicalPost',
-    safetyNoun: 'medical post',
-    hint: 'Click ground clear of the flood. The popup shows how far the nearest real hospital is, so you can see whether this post fills a gap.',
-    effectLabel: 'Field medical post for casualties and first aid',
-    formFields: [
-      { key: 'postType', label: 'Post type', type: 'select', options: [
-        { value: 'first_aid', label: 'First aid' },
-        { value: 'triage', label: 'Triage point' },
-        { value: 'trauma', label: 'Trauma / stabilisation' },
-        { value: 'mobile', label: 'Mobile unit' },
-      ], default: 'first_aid' },
-      { key: 'capacity', label: 'Capacity', type: 'number', optional: true, min: 1, max: 5000, step: 5, unit: 'patients', default: '' },
-    ],
-    submitLabel: 'Add medical post',
-    computeSummary: function (pending, forms, geoData) {
-      const rules = getResponseRules(geoData.scenario);
-      const lines = [floodClearanceLine(pending.nearestFloodM, rules)];
-
-      if (pending.nearestHospitalM === null || pending.nearestHospitalM === undefined) {
-        lines.push({ label: 'Nearest hospital', value: 'none found in the facilities layer', tone: 'warn' });
-      } else {
-        const km = pending.nearestHospitalM >= 1000;
-        const dist = km
-          ? (pending.nearestHospitalM / 1000).toFixed(1) + 'km'
-          : Math.round(pending.nearestHospitalM) + 'm';
-        lines.push({
-          label: 'Nearest hospital',
-          value: pending.nearestHospitalName + ', ' + dist + ' away',
-          // Close by is not wrong, but it is worth seeing before committing
-          // a post that may duplicate a hospital still in service.
-          tone: pending.nearestHospitalM < 300 ? 'warn' : 'good',
-        });
-      }
-      return lines;
-    },
-  },
-  {
-    key: 'supplyPoint',
-    label: 'Food & water distribution',
-    emoji: '🍲',
-    color: '#ca8a04',
-    kind: 'point',
-    phase: 2,
-    implemented: true,
-    targetType: 'supplyPoint',
-    safetyNoun: 'distribution point',
-    hint: 'Click ground clear of the flood. The popup reports whether a supply truck can actually reach the point.',
-    effectLabel: 'Distribution point for food and drinking water',
-    formFields: [
-      { key: 'supplyCapacity', label: 'Supply capacity', type: 'number', optional: true, min: 1, max: 100000, step: 50, unit: 'people/day', default: '' },
-    ],
-    submitLabel: 'Add distribution point',
-    computeSummary: function (pending, forms, geoData) {
-      const rules = getResponseRules(geoData.scenario);
-      const lines = [floodClearanceLine(pending.nearestFloodM, rules)];
-
-      if (pending.roadDistanceM === null || pending.roadDistanceM === undefined) {
-        lines.push({ label: 'Road access', value: 'road data not loaded — unverified', tone: 'warn' });
-      } else if (pending.roadReachable) {
-        lines.push({
-          label: 'Road access',
-          value: (pending.roadName || amenityLabel(pending.roadHighwayType)) + ', ' + Math.round(pending.roadDistanceM) + 'm',
-          tone: 'good',
-        });
-      } else {
-        lines.push({
-          label: 'Road access',
-          value: 'nearest road is ' + Math.round(pending.roadDistanceM) + 'm away — supplies would need carrying the last stretch',
-          tone: 'warn',
-        });
-      }
-      return lines;
-    },
-  },
-
-  // ---- Phase 3: specialised terrain actions ----
-  {
-    key: 'dewatering',
-    label: 'Dewatering pump',
-    emoji: '💧',
-    color: '#0891b2',
-    kind: 'point',
-    phase: 3,
-    implemented: true,
-    targetType: 'dewatering',
-    hint: 'Click standing water — the pump snaps to the deepest point within 60m, so it lands where water actually pools rather than on the shallow rim.',
-    effectLabel: 'Pump site for draining standing water',
-    formFields: [
-      { key: 'capacityLps', label: 'Pump capacity', type: 'number', min: 1, max: 5000, step: 5, unit: 'L/s', default: 50 },
-    ],
-    submitLabel: 'Add pump',
-    computeSummary: function (pending, forms, geoData) {
-      const lines = [];
-      if (pending.movedToDeepestM > 5) {
-        lines.push({
-          label: 'Moved to deepest',
-          value: Math.round(pending.movedToDeepestM) + 'm from your click, ' +
-            formatDepth(pending.clickDepthM) + ' → ' + formatDepth(pending.depthM),
-          tone: 'good',
-        });
-      } else {
-        lines.push({
-          label: 'Position',
-          value: 'already the deepest point within ' + pending.searchRadiusM + 'm',
-          tone: 'good',
-        });
-      }
-      lines.push({ label: 'Water depth here', value: formatDepth(pending.depthM), tone: 'bad' });
-      return lines;
-    },
-  },
-  {
-    key: 'helipad',
-    label: 'Helicopter landing zone',
-    emoji: '🚁',
-    color: '#475569',
-    kind: 'point',
-    phase: 3,
-    implemented: true,
-    targetType: 'helipad',
-    hint: 'Click dry open ground (parks, fields). Rejects buildings, anything in the flood extent, and any space too small to hold a 40m clear radius.',
-    effectLabel: 'Touchdown site for helicopter operations',
-    formFields: [],
-    submitLabel: 'Add landing zone',
-    computeSummary: function (pending, forms, geoData) {
-      const rules = getResponseRules(geoData.scenario);
-      return [
-        { label: 'Open ground', value: pending.spaceName, tone: 'good' },
-        { label: 'Clear radius', value: pending.clearRadiusM + 'm confirmed clear of buildings', tone: 'good' },
-        {
-          label: 'Flood clearance',
-          value: isFinite(pending.nearestFloodM)
-            ? Math.round(pending.nearestFloodM) + 'm from the nearest floodwater'
-            : 'no floodwater within the clear radius',
-          tone: 'good',
-        },
-        { label: 'Sized for', value: 'medium lift (Mi-17 class, ~21m rotor)' },
-      ];
-    },
-  },
-  {
-    key: 'diversion',
-    label: 'Traffic diversion point',
-    emoji: '↩️',
-    color: '#8b5cf6',
-    kind: 'point',
-    phase: 3,
-    implemented: true,
-    targetType: 'diversion',
-    hint: 'Click where traffic should be turned around. Requires a road closure already in this plan within 250m — close the flooded road first.',
-    effectLabel: 'Point where traffic is turned away from a closure',
-    formFields: [],
-    submitLabel: 'Add diversion point',
-    computeSummary: function (pending, forms, geoData) {
-      const lines = [
-        {
-          label: 'Diverting from',
-          value: pending.divertingFrom + ', ' + Math.round(pending.closureDistanceM) + 'm away',
-          tone: 'good',
-        },
-      ];
-      lines.push(pending.onRoad
-        ? { label: 'On road', value: pending.roadName || amenityLabel(pending.roadHighwayType) }
-        : { label: 'On road', value: 'no road within ' + getResponseRules(geoData.scenario).ROAD_SNAP_MAX_M + 'm of the click', tone: 'warn' });
-      if (pending.selfFlooded) {
-        lines.push({
-          label: 'Warning',
-          value: 'this point is itself under ' + formatDepth(pending.selfFloodDepthM) + ' of water',
-          tone: 'warn',
-        });
-      }
-
-      // Verdict from the directed road network — see the /diversion-check
-      // effect. Reported, never blocking: OSM oneway data is not perfect
-      // and the planner may know the junction better than the map does.
-      const dc = geoData.diversionCheck;
-      if (!dc) {
-        // nothing to add yet
-      } else if (dc.loading) {
-        lines.push({ label: 'Road-network check', value: 'checking which side of the closure this is on…' });
-      } else if (dc.error) {
-        lines.push({ label: 'Road-network check', value: 'could not run (' + dc.error + ') — position not verified', tone: 'warn' });
-      } else if (!dc.checked) {
-        lines.push({ label: 'Road-network check', value: dc.reason || 'not verifiable for this closure', tone: 'warn' });
-      } else {
-        lines.push(dc.upstream
-          ? { label: 'Position', value: 'upstream — traffic here still reaches the closure', tone: 'good' }
-          : { label: 'Position', value: 'NOT upstream — traffic passing here never meets that closure, so turning them here achieves nothing', tone: 'critical' });
-        lines.push(dc.alternative_exists
-          ? { label: 'Way round', value: 'a route past the closure exists from this point', tone: 'good' }
-          : { label: 'Way round', value: 'no route past the closure from here — drivers would need turning back further upstream', tone: 'critical' });
-      }
-      return lines;
-    },
-  },
   {
     key: 'warningPoint',
     label: 'Warning announcement point',
     emoji: '📢',
     color: '#f59e0b',
     kind: 'area',
-    phase: 3,
+    phase: 1,
     implemented: true,
     targetType: 'warningPoint',
     hint: 'Click a mosque or public point for loudspeaker warnings — snaps onto a real one if it is within 80m. Set the coverage radius to see what it reaches.',
@@ -412,12 +86,665 @@ const RESPONSE_TOOLS = [
       return lines;
     },
   },
+  {
+    key: 'evacuationZone',
+    label: 'Priority evacuation zone',
+    emoji: '⚠️',
+    color: '#7c3aed',
+    kind: 'area',
+    phase: 1,
+    implemented: true,
+    targetType: 'evacuationZone',
+    hint: 'Click the centre of an area to evacuate first, then set its radius — the zone reports its deepest water, how many buildings it covers, and any hospital inside it',
+    effectLabel: 'Marks an area for first-priority evacuation',
+    formFields: [
+      { key: 'radiusM', label: 'Zone radius', type: 'number', min: 50, max: 2000, step: 25, unit: 'm', default: 300 },
+    ],
+    submitLabel: 'Add evacuation zone',
+    computeSummary: function (pending, forms, geoData) {
+      const radius = Number(forms.radiusM);
+      if (!radius || radius <= 0) {
+        return [{ label: 'Zone', value: 'Enter a radius above 0 to see what is inside', tone: 'warn' }];
+      }
+      const stats = computeEvacuationZoneStats(pending.lat, pending.lng, radius, geoData.scenario, geoData);
+      const lines = [];
+      if (stats.critical) {
+        lines.push({
+          label: 'PRIORITY',
+          value: 'CRITICAL — ' + stats.hospitals.length + ' hospital' + (stats.hospitals.length > 1 ? 's' : '') + ' inside: ' + stats.hospitals.join(', '),
+          tone: 'critical',
+        });
+      }
+      lines.push({
+        label: 'Max water depth',
+        value: stats.maxDepthM > 0 ? formatDepth(stats.maxDepthM) : 'no flooding in this zone',
+        tone: stats.maxDepthM > 0 ? 'bad' : 'warn',
+      });
+      lines.push({ label: 'Area flooded', value: stats.floodedPercent + '%' });
+      lines.push({ label: 'Buildings inside', value: String(stats.buildingCount) });
+      return lines;
+    },
+  },
+  {
+    // MERGED: "Close flooded road" + "Traffic diversion point" into one
+    // pin. Key stays 'closeRoad' so the existing tested resolver
+    // (resolveCloseFloodedRoad — road + depth check, unchanged) and the
+    // closedRoads bucket it feeds into are untouched. What is new: while
+    // the confirm popup is open, the same real directed-road-network
+    // /diversion-check the old standalone diversion tool already used is
+    // run against THIS road closing itself, to answer "with this closed,
+    // does a detour still exist?" — and unlike the old diversion tool,
+    // that answer is now a hard gate on submission, not advisory.
+    key: 'closeRoad',
+    label: 'Road closure & diversion point',
+    emoji: '🚧',
+    color: '#dc2626',
+    kind: 'road',
+    phase: 1,
+    implemented: true,
+    targetType: 'floodedRoad',
+    hint: 'Click where a road enters the flooded segment — rejects roads that are dry, roads whose water is too shallow to matter, and closures with no alternate route around them.',
+    effectLabel: 'Closes the road and marks the diversion at the same point',
+    formFields: [
+      { key: 'durationHr', label: 'Expected duration', type: 'number', optional: true, min: 1, max: 168, step: 1, unit: 'hr', default: '' },
+    ],
+    submitLabel: 'Close this road',
+    computeSummary: function (pending, forms, geoData) {
+      const rules = getResponseRules(geoData.scenario);
+      const lines = [
+        { label: 'Road', value: pending.roadName || String(pending.roadHighwayType).replace(/_/g, ' ') },
+        { label: 'Water on road', value: formatDepth(pending.depthM), tone: 'bad' },
+        { label: 'Impassable above', value: formatDepth(rules.IMPASSABLE_ROAD_DEPTH_M) },
+      ];
+      if (pending.floodedRoadIndex === null || pending.floodedRoadIndex === undefined) {
+        lines.push({ label: 'Note', value: 'Not one of the roads the simulation flagged — closed on measured depth', tone: 'warn' });
+      }
+
+      // Real directed-graph check: with this road closed, is there still
+      // a way from one side to the other that stays outside the flood?
+      // This is what actually decides whether the placement can be
+      // submitted — see the submit button below.
+      const dc = geoData.diversionCheck;
+      if (!dc) {
+        // nothing to add yet
+      } else if (dc.loading) {
+        lines.push({ label: 'Alternate route', value: 'checking whether a detour exists…' });
+      } else if (dc.error) {
+        lines.push({ label: 'Alternate route', value: 'could not check (' + dc.error + ') — cannot confirm a detour exists', tone: 'warn' });
+      } else if (!dc.checked) {
+        lines.push({ label: 'Alternate route', value: dc.reason || 'not verifiable for this road', tone: 'warn' });
+      } else {
+        lines.push(dc.alternative_exists
+          ? { label: 'Alternate route', value: 'a detour outside the flood exists — this closure can be added', tone: 'good' }
+          : { label: 'Alternate route', value: 'NO detour exists — closing this road would cut this area off entirely', tone: 'critical' });
+      }
+      return lines;
+    },
+  },
+  {
+    key: 'boatLaunch',
+    label: 'Boat launch point',
+    emoji: '🛟',
+    color: '#0ea5e9',
+    kind: 'point',
+    phase: 1,
+    implemented: true,
+    targetType: 'boatLaunch',
+    hint: 'Click where rescue boats go in — needs floodwater at or beside the point AND a road close enough to get a trailer there',
+    effectLabel: 'Deployment point for boat rescue teams',
+    formFields: [
+      { key: 'boatCount', label: 'Boats available', type: 'number', optional: true, min: 1, max: 50, step: 1, unit: '', default: '' },
+    ],
+    submitLabel: 'Add launch point',
+    computeSummary: function (pending, forms, geoData) {
+      const lines = [];
+      if (pending.atWaterEdge) {
+        lines.push({ label: 'Water', value: Math.round(pending.waterDistanceM) + 'm away, ' + formatDepth(pending.maxDepthNearbyM) + ' deep' });
+      } else {
+        lines.push({ label: 'Water at point', value: formatDepth(pending.depthM) + ' deep' });
+      }
+      lines.push({
+        label: 'Road access',
+        value: (pending.roadName || String(pending.roadHighwayType).replace(/_/g, ' ')) + ', ' + Math.round(pending.roadDistanceM) + 'm',
+        tone: 'good',
+      });
+      return lines;
+    },
+  },
+  {
+    // MERGED: "Relief camp / shelter" + "Medical / first-aid post" into
+    // one pin with two independent optional capacity fields, so a single
+    // point can be a shelter, a medical post, or both. Placement rule:
+    // outside the flood polygon, on an open road, within walking
+    // distance of an existing evacuation zone.
+    key: 'reliefMedicalPost',
+    label: 'Relief camp / medical post',
+    emoji: '🏕️',
+    color: '#16a34a',
+    kind: 'point',
+    phase: 2,
+    implemented: true,
+    targetType: 'reliefMedicalPost',
+    safetyNoun: 'relief/medical point',
+    hint: 'Requires a priority evacuation zone already placed nearby. Must sit outside the flood, on an open road, walkable from that zone — snaps onto a real school/shelter if one close by is itself safe.',
+    effectLabel: 'Shelter and/or field medical post serving a nearby evacuation zone',
+    formFields: [
+      { key: 'shelterCapacity', label: 'Shelter capacity', type: 'number', optional: true, min: 1, max: 20000, step: 10, unit: 'people', default: '' },
+      { key: 'medicalCapacity', label: 'Medical capacity', type: 'number', optional: true, min: 1, max: 5000, step: 5, unit: 'patients', default: '' },
+    ],
+    submitLabel: 'Add relief / medical point',
+    computeSummary: function (pending, forms, geoData) {
+      const rules = getResponseRules(geoData.scenario);
+      const lines = [
+        { label: 'Evacuation zone', value: Math.round(pending.nearestZoneM) + 'm away', tone: 'good' },
+        {
+          label: 'Road access',
+          value: (pending.roadName || amenityLabel(pending.roadHighwayType)) + ', ' + Math.round(pending.roadDistanceM) + 'm',
+          tone: 'good',
+        },
+      ];
+      if (pending.snappedFacilityName) {
+        lines.push({
+          label: 'Snapped to',
+          value: pending.snappedFacilityName + ' (' + amenityLabel(pending.snappedFacilityAmenity) + ', ' +
+            Math.round(pending.snapDistanceM) + 'm from your click)',
+          tone: 'good',
+        });
+      } else if (pending.rejectedSnapReason) {
+        lines.push({ label: 'Site', value: 'Open ground — ' + pending.rejectedSnapReason, tone: 'warn' });
+      } else {
+        lines.push({ label: 'Site', value: 'Open ground — no mapped school or shelter within ' + rules.SHELTER_SNAP_MAX_M + 'm' });
+      }
+      lines.push(floodClearanceLine(pending.nearestFloodM, rules));
+      if (pending.nearestHospitalM === null || pending.nearestHospitalM === undefined) {
+        lines.push({ label: 'Nearest hospital', value: 'none found in the facilities layer', tone: 'warn' });
+      } else {
+        const dist = pending.nearestHospitalM >= 1000
+          ? (pending.nearestHospitalM / 1000).toFixed(1) + 'km'
+          : Math.round(pending.nearestHospitalM) + 'm';
+        lines.push({
+          label: 'Nearest hospital',
+          value: pending.nearestHospitalName + ', ' + dist + ' away',
+          tone: pending.nearestHospitalM < 300 ? 'warn' : 'good',
+        });
+      }
+      return lines;
+    },
+  },
 ];
 
+// ---------------------------------------------------------------------
+// RAINFALL (pluvial) response actions.
+//
+// Deliberately a SEPARATE list, not a filtered view of RESPONSE_TOOLS —
+// rainfall floods low points anywhere in the sector via drainage
+// overwhelm, not a flood-extent polygon around the nullah, so it needs
+// its own six actions with their own validation. See the resolveRainXxx
+// functions and RESPONSE_RULES.rainfall below.
+// ---------------------------------------------------------------------
+const RAINFALL_RESPONSE_TOOLS = [
+  {
+    key: 'rainWarning',
+    label: 'Warning announcement point',
+    emoji: '📢',
+    color: '#f59e0b',
+    kind: 'area',
+    implemented: true,
+    targetType: 'rainWarning',
+    hint: 'Valid once the forecast reaches Moderate (10.1mm+/24hr) — this is a broadcast point, so it can sit anywhere reachable, not just near a risk zone. Snaps to a real mosque/school within 80m.',
+    effectLabel: 'Loudspeaker / siren coverage for residents',
+    formFields: [
+      { key: 'coverageRadiusM', label: 'Coverage radius', type: 'number', min: 50, max: 3000, step: 25, unit: 'm', default: 400 },
+    ],
+    submitLabel: 'Add warning point',
+    computeSummary: function (pending, forms, geoData) {
+      const rules = getResponseRules(geoData.scenario);
+      const lines = [
+        { label: 'Forecast band', value: rainfallBandLabel(geoData.scenario), tone: 'good' },
+      ];
+      if (pending.snappedFacilityName) {
+        lines.push({
+          label: 'Snapped to',
+          value: pending.snappedFacilityName + ' (' + amenityLabel(pending.snappedFacilityAmenity) + ', ' +
+            Math.round(pending.snapDistanceM) + 'm from your click)',
+          tone: 'good',
+        });
+      } else {
+        lines.push({ label: 'Site', value: 'open point — no mosque or public building within ' + rules.WARNING_SNAP_MAX_M + 'm' });
+      }
+      const radius = Number(forms.coverageRadiusM);
+      if (!radius || radius <= 0) {
+        lines.push({ label: 'Coverage', value: 'enter a radius above 0 to see what it reaches', tone: 'warn' });
+      } else {
+        const cov = computeWarningCoverage(pending.lat, pending.lng, radius, geoData);
+        lines.push({ label: 'Buildings covered', value: String(cov.buildingCount) });
+        lines.push({ label: 'People (rough estimate)', value: '≈ ' + cov.estimatedPeople + ' at 6.5 per building' });
+      }
+      return lines;
+    },
+  },
+  {
+    key: 'rainEvacZone',
+    label: 'Priority evacuation zone',
+    emoji: '⚠️',
+    color: '#7c3aed',
+    kind: 'area',
+    implemented: true,
+    targetType: 'rainEvacZone',
+    hint: 'Valid at Heavy (30.1mm+/24hr) and above, and must overlap a mapped drainage-risk zone (orange/red on the map) — rainfall pools at specific low points, not the whole sector.',
+    effectLabel: 'Marks a drainage-risk pocket for first-priority evacuation',
+    formFields: [
+      { key: 'radiusM', label: 'Zone radius', type: 'number', min: 50, max: 2000, step: 25, unit: 'm', default: 300 },
+    ],
+    submitLabel: 'Add evacuation zone',
+    computeSummary: function (pending, forms, geoData) {
+      const radius = Number(forms.radiusM);
+      const lines = [{ label: 'Forecast band', value: rainfallBandLabel(geoData.scenario), tone: 'good' }];
+      if (!radius || radius <= 0) {
+        lines.push({ label: 'Zone', value: 'Enter a radius above 0 to see what is inside', tone: 'warn' });
+        return lines;
+      }
+      const stats = computeRainfallZoneStats(pending.lat, pending.lng, radius, geoData);
+      if (stats.critical) {
+        lines.push({
+          label: 'PRIORITY',
+          value: 'CRITICAL — ' + stats.hospitals.length + ' hospital' + (stats.hospitals.length > 1 ? 's' : '') + ' inside: ' + stats.hospitals.join(', '),
+          tone: 'critical',
+        });
+      }
+      lines.push({
+        label: 'Drainage risk',
+        value: stats.maxRiskClass ? stats.maxRiskClass.toUpperCase() + ' zone inside' : 'no risk zone overlap',
+        tone: stats.maxRiskClass ? 'bad' : 'warn',
+      });
+      lines.push({ label: 'Low points inside', value: String(stats.lowPointCount) });
+      lines.push({ label: 'Buildings inside', value: String(stats.buildingCount) });
+      return lines;
+    },
+  },
+  {
+    key: 'rainRoadClosure',
+    label: 'Road closure & diversion',
+    emoji: '🚧',
+    color: '#dc2626',
+    kind: 'road',
+    implemented: true,
+    targetType: 'rainRoadClosure',
+    hint: 'Click a road at a flagged underpass or low point (blue dots) — valid at Heavy (30.1mm+/24hr) and above. Closes the road and marks the diversion in one action.',
+    effectLabel: 'Closes the road at this low point and marks it as a diversion point',
+    formFields: [
+      { key: 'durationHr', label: 'Expected duration', type: 'number', optional: true, min: 1, max: 168, step: 1, unit: 'hr', default: '' },
+    ],
+    submitLabel: 'Close & mark diversion',
+    computeSummary: function (pending, forms, geoData) {
+      const lines = [
+        { label: 'Forecast band', value: rainfallBandLabel(geoData.scenario), tone: 'good' },
+        { label: 'Road', value: pending.roadName || amenityLabel(pending.roadHighwayType) },
+        { label: 'Flagged as', value: (pending.lowPointKind === 'underpass' ? 'Underpass' : 'Road sag') + ', drop ' + pending.dropM + 'm', tone: 'bad' },
+      ];
+      lines.push(pending.hasAlternate
+        ? { label: 'Alternate route', value: 'a different road exists nearby to divert onto', tone: 'good' }
+        : { label: 'Alternate route', value: 'no other road found nearby — traffic would have nowhere to go', tone: 'critical' });
+      return lines;
+    },
+  },
+  {
+    key: 'rainWaterRescue',
+    label: 'Water rescue staging point',
+    emoji: '🛟',
+    color: '#0ea5e9',
+    kind: 'point',
+    implemented: true,
+    targetType: 'rainWaterRescue',
+    hint: 'Valid ONLY at Very heavy (70.1mm+/24hr) and above, and adjacent to a High/Severe drainage-risk zone. Covers boat AND rope/wading/swift-water teams — urban flash-flood water is usually too shallow and fast for boats alone.',
+    effectLabel: 'Staging point for water rescue teams (boat, rope, swift-water)',
+    formFields: [
+      { key: 'teamsAvailable', label: 'Teams available', type: 'number', optional: true, min: 1, max: 20, step: 1, unit: '', default: '' },
+    ],
+    submitLabel: 'Add staging point',
+    computeSummary: function (pending, forms, geoData) {
+      return [
+        { label: 'Forecast band', value: rainfallBandLabel(geoData.scenario), tone: 'good' },
+        { label: 'Adjacent zone', value: pending.zoneClass.toUpperCase() + ' risk, pools up to ' + pending.zoneMaxSinkM + 'm', tone: 'bad' },
+      ];
+    },
+  },
+  {
+    key: 'rainMedicalPost',
+    label: 'Medical / first-aid post',
+    emoji: '🚑',
+    color: '#e11d48',
+    kind: 'point',
+    implemented: true,
+    targetType: 'rainMedicalPost',
+    hint: 'Requires an evacuation zone already placed nearby. Must sit outside every drainage-risk zone, on an open (not closed) road.',
+    effectLabel: 'Field medical post for casualties and first aid',
+    formFields: [
+      { key: 'postType', label: 'Post type', type: 'select', options: [
+        { value: 'first_aid', label: 'First aid' },
+        { value: 'triage', label: 'Triage point' },
+        { value: 'trauma', label: 'Trauma / stabilisation' },
+        { value: 'mobile', label: 'Mobile unit' },
+      ], default: 'first_aid' },
+      { key: 'capacity', label: 'Capacity', type: 'number', optional: true, min: 1, max: 5000, step: 5, unit: 'patients', default: '' },
+    ],
+    submitLabel: 'Add medical post',
+    computeSummary: function (pending, forms, geoData) {
+      const lines = [
+        { label: 'Nearest evac zone', value: Math.round(pending.nearestZoneM) + 'm away', tone: 'good' },
+        { label: 'Road access', value: (pending.roadName || amenityLabel(pending.roadHighwayType)) + ', ' + Math.round(pending.roadDistanceM) + 'm', tone: 'good' },
+      ];
+      if (pending.nearestHospitalM === null || pending.nearestHospitalM === undefined) {
+        lines.push({ label: 'Nearest hospital', value: 'none found in the facilities layer', tone: 'warn' });
+      } else {
+        const dist = pending.nearestHospitalM >= 1000 ? (pending.nearestHospitalM / 1000).toFixed(1) + 'km' : Math.round(pending.nearestHospitalM) + 'm';
+        lines.push({ label: 'Nearest hospital', value: pending.nearestHospitalName + ', ' + dist + ' away', tone: pending.nearestHospitalM < 300 ? 'warn' : 'good' });
+      }
+      return lines;
+    },
+  },
+  {
+    key: 'rainReliefCamp',
+    label: 'Relief camp / shelter',
+    emoji: '🏕️',
+    color: '#16a34a',
+    kind: 'point',
+    implemented: true,
+    targetType: 'rainReliefCamp',
+    hint: 'Same placement rule as the medical post — requires a nearby evacuation zone, outside every drainage-risk zone, on an open road. Snaps to a real school/community building if one is close by.',
+    effectLabel: 'Shelter site for displaced families — can absorb food/water provisioning as a capacity attribute',
+    formFields: [
+      { key: 'capacity', label: 'Capacity', type: 'number', min: 1, max: 20000, step: 10, unit: 'people', default: 200 },
+    ],
+    submitLabel: 'Add shelter',
+    computeSummary: function (pending, forms, geoData) {
+      const lines = [
+        { label: 'Nearest evac zone', value: Math.round(pending.nearestZoneM) + 'm away', tone: 'good' },
+      ];
+      if (pending.snappedFacilityName) {
+        lines.push({
+          label: 'Snapped to',
+          value: pending.snappedFacilityName + ' (' + amenityLabel(pending.snappedFacilityAmenity) + ', ' + Math.round(pending.snapDistanceM) + 'm from your click)',
+          tone: 'good',
+        });
+      } else {
+        lines.push({ label: 'Site', value: 'open ground, on a mapped road' });
+      }
+      lines.push({ label: 'Road access', value: (pending.roadName || amenityLabel(pending.roadHighwayType)) + ', ' + Math.round(pending.roadDistanceM) + 'm', tone: 'good' });
+      return lines;
+    },
+  },
+];
+
+
+// ---------------------------------------------------------------------
+// DRAINAGE FAILURE response actions.
+//
+// A separate list, not a filtered view of RESPONSE_TOOLS or
+// RAINFALL_RESPONSE_TOOLS — drainage failure is about the STORM DRAIN
+// NETWORK being overwhelmed (culverts, manholes, pump capacity), not a
+// river polygon or dispersed urban ponding. Because it genuinely IS about
+// water backing up through the channel/drain network, it reuses the
+// live flood-depth grid (the same physics infrastructure river_overflow
+// uses) — but every threshold and rule below is new and specific to
+// drain-network concepts. See the resolveDrainXxx functions.
+// ---------------------------------------------------------------------
+const DRAINAGE_FAILURE_RESPONSE_TOOLS = [
+  {
+    key: 'drainBlockageClearance',
+    label: 'Blockage / debris clearance point',
+    emoji: '🧹',
+    color: '#b45309',
+    kind: 'point',
+    implemented: true,
+    targetType: 'drainBlockageClearance',
+    hint: 'Click where a road runs close to the nullah (a culvert). Valid only on a HIGH-capacity culvert (trunk/primary/secondary) that is backing up anyway — that mismatch is what points to a blockage, not just water being present.',
+    effectLabel: 'Dispatches a crew to clear debris/silt from this culvert',
+    formFields: [],
+    submitLabel: 'Dispatch clearance crew',
+    computeSummary: function (pending, forms, geoData) {
+      return [
+        { label: 'Culvert road', value: pending.roadName || amenityLabel(pending.roadHighwayType), tone: 'good' },
+        { label: 'Capacity rating', value: pending.highwayClass.toUpperCase() + ' — should carry more than this', tone: 'good' },
+        { label: 'Water backing up', value: formatDepth(pending.depthM) + ' — flow mismatch', tone: 'bad' },
+      ];
+    },
+  },
+  {
+    key: 'drainPumpDeployment',
+    label: 'Emergency drainage crew / pump deployment',
+    emoji: '🚜',
+    color: '#0891b2',
+    kind: 'point',
+    implemented: true,
+    targetType: 'drainPumpDeployment',
+    hint: 'Click a known chronic low point (blue dots) — pre-positions mobile pump/crew equipment there before water peaks, not after.',
+    effectLabel: 'Pre-positions mobile pump/crew equipment at this low point',
+    formFields: [
+      { key: 'pumpsAvailable', label: 'Pumps available', type: 'number', optional: true, min: 1, max: 50, step: 1, unit: '', default: '' },
+    ],
+    submitLabel: 'Deploy to this point',
+    computeSummary: function (pending, forms) {
+      const lines = [
+        { label: 'Low point type', value: pending.lowPointKind === 'underpass' ? 'Underpass' : 'Road sag', tone: 'good' },
+        { label: 'Historic drop', value: pending.dropM + 'm below both approaches' },
+      ];
+      if (pending.currentDepthM > 0) lines.push({ label: 'Currently flooded', value: formatDepth(pending.currentDepthM), tone: 'bad' });
+      return lines;
+    },
+  },
+  {
+    key: 'drainSewerOverflow',
+    label: 'Sewer / manhole overflow marker',
+    emoji: '☣️',
+    color: '#7c2d12',
+    kind: 'point',
+    implemented: true,
+    targetType: 'drainSewerOverflow',
+    hint: 'Click a road junction (3+ connecting roads) where water is actually surfacing — flags a contamination risk, distinct from an ordinary flood hazard.',
+    effectLabel: 'Contamination-warning marker for public health / sanitation crews',
+    formFields: [],
+    submitLabel: 'Add overflow marker',
+    computeSummary: function (pending) {
+      return [
+        { label: '☣️ CONTAMINATION RISK', value: 'sewer/manhole overflow — not a normal flood hazard', tone: 'critical' },
+        { label: 'Junction', value: pending.junctionDegree + '-way road junction' },
+        { label: 'Water surfacing', value: formatDepth(pending.depthM), tone: 'bad' },
+      ];
+    },
+  },
+  {
+    key: 'drainVectorControl',
+    label: 'Standing water / vector-control point',
+    emoji: '🦟',
+    color: '#4d7c0f',
+    kind: 'point',
+    implemented: true,
+    targetType: 'drainVectorControl',
+    hint: 'Click standing water. Requires an observed/expected standing duration of 72h+ (3 days — the standard window before mosquito larvae reach adulthood) before it is worth a larvicide/spraying crew.',
+    effectLabel: 'Flags standing water for larvicide/spraying crews — NOT a rescue action',
+    formFields: [
+      { key: 'durationHr', label: 'Standing duration (observed or expected)', type: 'number', min: 72, max: 720, step: 1, unit: 'hr', default: 96 },
+    ],
+    submitLabel: 'Flag for vector control',
+    computeSummary: function (pending, forms) {
+      const lines = [{ label: 'Standing water here', value: formatDepth(pending.depthM), tone: 'bad' }];
+      const hrs = Number(forms.durationHr);
+      if (hrs) lines.push({ label: 'Standing duration', value: hrs + 'h (' + (hrs / 24).toFixed(1) + ' days)', tone: hrs >= 72 ? 'good' : 'warn' });
+      lines.push({ label: 'Crew type', value: 'Larvicide / spraying — not water rescue' });
+      return lines;
+    },
+  },
+  {
+    key: 'drainBypass',
+    label: 'Temporary diversion / bypass point',
+    emoji: '↪️',
+    color: '#6d28d9',
+    kind: 'point',
+    implemented: true,
+    targetType: 'drainBypass',
+    hint: 'Click a currently flooded low point — finds the nearest functioning (less backed-up) nullah segment and marks a temporary bypass flow path to it for a works crew.',
+    effectLabel: 'Marks a temporary flow path from this low point to a functioning drain segment',
+    formFields: [],
+    submitLabel: 'Mark bypass path',
+    computeSummary: function (pending) {
+      return [
+        { label: 'Origin', value: formatDepth(pending.originDepthM) + ' standing at this low point', tone: 'bad' },
+        { label: 'Bypass target', value: Math.round(pending.distanceM) + 'm away, ' + formatDepth(pending.destDepthM) + ' there', tone: 'good' },
+      ];
+    },
+  },
+];
+
+// ---------------------------------------------------------------------
+// DAM RELEASE response actions.
+//
+// Grounded in real, documented practice: Rawal Dam releases directly
+// into Korang Nullah, which runs through this exact corridor. Unlike
+// rainfall or a river naturally overflowing, a dam release has a named
+// authority actively controlling the water and a KNOWN lead time (real
+// advisories sound sirens ~30 minutes before spillway gates open) — so
+// this scenario gets a countdown, not a generic alert, and every action
+// below is built around that arrival-time math.
+//
+// A separate list, not a filtered view of any other RESPONSE_TOOLS
+// array — see the resolveDamXxx functions below for the (entirely new)
+// validation.
+// ---------------------------------------------------------------------
+const DAM_RELEASE_RESPONSE_TOOLS = [
+  {
+    key: 'damReleaseTracking',
+    label: 'Release-rate tracking point',
+    emoji: '📊',
+    color: '#581c87',
+    kind: 'point',
+    implemented: true,
+    targetType: 'damReleaseTracking',
+    hint: 'Click anywhere in the modeled area to log the CURRENT discharge rate from the dam — this is a status reading, not a rescue pin. It drives the countdown math for the warning point, evacuation zone and rally point below.',
+    effectLabel: 'Logs the current dam discharge rate for the whole plan',
+    formFields: [
+      { key: 'dischargeCusecs', label: 'Current discharge rate', type: 'number', min: 1, max: 50000, step: 1, unit: 'cusecs', default: 6283 },
+    ],
+    submitLabel: 'Log discharge rate',
+    computeSummary: function (pending, forms) {
+      const rules = getResponseRules({ cause_type: 'dam_release' });
+      const cusecs = Number(forms.dischargeCusecs) || rules.REFERENCE_DISCHARGE_CUSECS;
+      const lines = [
+        { label: 'Discharge rate', value: cusecs.toLocaleString() + ' cusecs', tone: 'good' },
+      ];
+      if (cusecs === rules.REFERENCE_DISCHARGE_CUSECS) {
+        lines.push({ label: 'Reference', value: 'matches the documented 2-ft reservoir drawdown release' });
+      }
+      lines.push({ label: 'Effect', value: 'the warning countdown, evacuation tiers and rally-point checks below all use whichever tracking point was logged most recently' });
+      return lines;
+    },
+  },
+  {
+    key: 'damWarningPoint',
+    label: 'Dam-release warning point',
+    emoji: '⏱️',
+    color: '#dc2626',
+    kind: 'area',
+    implemented: true,
+    targetType: 'damWarningPoint',
+    hint: 'Click anywhere reachable — computes a real countdown to when the release wave reaches this point, from the dam\'s known distance and the current discharge rate. Snaps to a real mosque/school within 80m for broadcast.',
+    effectLabel: 'A literal countdown to wave arrival, not a generic alert',
+    formFields: [],
+    submitLabel: 'Add warning point',
+    computeSummary: function (pending) {
+      const lines = [
+        { label: 'Distance from Rawal Dam', value: pending.distanceFromDamKm.toFixed(1) + 'km (straight-line estimate)' },
+        { label: 'Estimated arrival', value: formatCountdown(pending.arrivalMinutes), tone: pending.arrivalMinutes < 30 ? 'critical' : 'bad' },
+        { label: 'Discharge used', value: pending.dischargeCusecs.toLocaleString() + ' cusecs' },
+      ];
+      if (pending.snappedFacilityName) {
+        lines.push({ label: 'Snapped to', value: pending.snappedFacilityName + ' (' + amenityLabel(pending.snappedFacilityAmenity) + ')', tone: 'good' });
+      }
+      return lines;
+    },
+  },
+  {
+    key: 'damEvacZone',
+    label: 'Time-tiered evacuation zone',
+    emoji: '🌊',
+    color: '#7c3aed',
+    kind: 'area',
+    implemented: true,
+    targetType: 'damEvacZone',
+    hint: 'Click along Korang Nullah — the zone is automatically labelled 🔴 Immediate (under 30min), 🟠 Soon (30min-2hr) or 🔵 Later (2hr+), based on how long the release wave actually takes to reach it — not a single flat radius regardless of distance from the dam.',
+    effectLabel: 'Evacuation urgency banded by real wave-arrival time',
+    formFields: [
+      { key: 'radiusM', label: 'Zone radius', type: 'number', min: 50, max: 2000, step: 25, unit: 'm', default: 300 },
+    ],
+    submitLabel: 'Add evacuation zone',
+    computeSummary: function (pending, forms, geoData) {
+      const lines = [
+        { label: 'Distance from Rawal Dam', value: pending.distanceFromDamKm.toFixed(1) + 'km' },
+        { label: 'Urgency', value: tierLabel(pending.tier) + ' · ' + formatCountdown(pending.arrivalMinutes) + ' until the water arrives', tone: tierTone(pending.tier) },
+      ];
+      const radius = Number(forms.radiusM);
+      if (radius > 0) {
+        const stats = computeDamZoneStats(pending.lat, pending.lng, radius, geoData);
+        if (stats.critical) {
+          lines.push({ label: 'PRIORITY', value: 'CRITICAL — hospital inside: ' + stats.hospitals.join(', '), tone: 'critical' });
+        }
+        lines.push({ label: 'Buildings inside', value: String(stats.buildingCount) });
+      }
+      return lines;
+    },
+  },
+  {
+    key: 'damCrossingClosure',
+    label: 'Bridge / crossing closure point',
+    emoji: '🌉',
+    color: '#b45309',
+    kind: 'point',
+    implemented: true,
+    targetType: 'damCrossingClosure',
+    hint: 'Click a footbridge or informal crossing over the nullah. Valid only while an active release is under way — the danger here is sudden current/velocity, not standing depth, so this does not use the generic road-closure depth check.',
+    effectLabel: 'Closes a crossing made dangerous by sudden current, not depth',
+    formFields: [],
+    submitLabel: 'Close this crossing',
+    computeSummary: function (pending) {
+      return [
+        { label: '⚠️ Hazard', value: 'sudden current / velocity change — not water depth', tone: 'critical' },
+        { label: 'Distance from Rawal Dam', value: pending.distanceFromDamKm.toFixed(1) + 'km' },
+        { label: 'Estimated arrival here', value: formatCountdown(pending.arrivalMinutes), tone: 'bad' },
+      ];
+    },
+  },
+  {
+    key: 'damRallyPoint',
+    label: 'High-ground rally point',
+    emoji: '🏔️',
+    color: '#166534',
+    kind: 'point',
+    implemented: true,
+    targetType: 'damRallyPoint',
+    hint: 'Click high/dry ground near the nullah. Valid only if it is actually reachable ON FOOT before the release wave gets there — not just "high" in the abstract.',
+    effectLabel: 'Close, fast refuge — reachable before the surge, not a distant shelter',
+    formFields: [],
+    submitLabel: 'Add rally point',
+    computeSummary: function (pending) {
+      return [
+        { label: 'Walk from the nullah', value: Math.round(pending.walkMinutes) + ' min', tone: 'good' },
+        { label: 'Wave arrival there', value: formatCountdown(pending.arrivalMinutes), tone: 'bad' },
+        { label: 'Safety margin', value: Math.round(pending.arrivalMinutes - pending.walkMinutes) + ' min to spare', tone: 'good' },
+      ];
+    },
+  },
+];
+
+// SYNC: prevention_constants.py ACTION_VALIDATION_CONFIG — every tool's
+// `validationConfig` object below has an identical entry there, keyed by
+// this array's `key`. If you change a validationConfig value here, update
+// it there too (and vice versa) — the AI Prevention Proposer's Python
+// validator (Backend/prevention_validation.py) must reject/accept exactly
+// what this file's validatePlacement() would.
 const PREVENTION_TOOLS = [
   {
     key: 'desilt',
-    label: 'Desilt nullah section',
+    label: 'Desilt Nullah',
     causeTypes: ['rainfall', 'drainage_failure'],
     emoji: '🪣',
     color: '#0891b2',
@@ -435,7 +762,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'clearDrains',
-    label: 'Clear blocked drains',
+    label: 'Unblock Drain',
     causeTypes: ['rainfall', 'drainage_failure'],
     emoji: '🕳️',
     color: '#f59e0b',
@@ -452,7 +779,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'embankment',
-    label: 'Build / raise embankment',
+    label: 'Raise Protective Bank',
     causeTypes: ['river_overflow', 'dam_release'],
     emoji: '🧱',
     color: '#78350f',
@@ -481,7 +808,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'widenChannel',
-    label: 'Widen channel section',
+    label: 'Widen Waterway',
     causeTypes: ['rainfall', 'river_overflow', 'drainage_failure'],
     emoji: '📏',
     color: '#0284c7',
@@ -504,7 +831,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'removeEncroachment',
-    label: 'Remove encroachment',
+    label: 'Clear Blocking Structure',
     causeTypes: ['river_overflow', 'dam_release'],
     emoji: '🏚️',
     color: '#b91c1c',
@@ -525,7 +852,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'retentionPond',
-    label: 'Retention pond',
+    label: 'Water Storage Pond',
     causeTypes: ['rainfall', 'river_overflow', 'drainage_failure', 'dam_release'],
     emoji: '🌊',
     color: '#0d9488',
@@ -549,7 +876,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'warningGauge',
-    label: 'Community alert point',
+    label: 'Flood Alert Sensor',
     causeTypes: ['river_overflow', 'drainage_failure', 'dam_release'],
     emoji: '🔊',
     color: '#7c3aed',
@@ -572,7 +899,7 @@ const PREVENTION_TOOLS = [
   },
   {
     key: 'greenBuffer',
-    label: 'Green buffer / plantation',
+    label: 'Tree Buffer Zone',
     causeTypes: ['rainfall', 'river_overflow', 'dam_release'],
     emoji: '🌳',
     color: '#16a34a',
@@ -607,7 +934,7 @@ const PREVENTION_TOOLS = [
 // This stops "desilt the nullah" from silently accepting a click on a
 // road or an empty field -- the click must land on a real channel.
 // ---------------------------------------------------------------------
-const WATERWAY_SNAP_MAX_M = 30; // real channel width (~3m) + click/zoom tolerance
+const WATERWAY_SNAP_MAX_M = 30; // real channel width (~3m) + click/zoom tolerance // SYNC: prevention_constants.py WATERWAY_SNAP_MAX_M
 
 function findNearestWaterwaySegment(lngLat, waterwaysGeoJSON, maxDistanceM) {
   if (!waterwaysGeoJSON || !waterwaysGeoJSON.features || waterwaysGeoJSON.features.length === 0) {
@@ -642,10 +969,10 @@ function findNearestWaterwaySegment(lngLat, waterwaysGeoJSON, maxDistanceM) {
 }
 
 // Embankment-specific constants (used by the full-line validation)
-const EMBANKMENT_MIN_DISTANCE_M = 5;
-const EMBANKMENT_MAX_DISTANCE_M = 50;
-const EMBANKMENT_ROAD_BUFFER_M = 15;
-const EMBANKMENT_SAMPLE_INTERVAL_M = 5;
+const EMBANKMENT_MIN_DISTANCE_M = 5; // SYNC: prevention_constants.py EMBANKMENT_MIN_DISTANCE_M
+const EMBANKMENT_MAX_DISTANCE_M = 50; // SYNC: prevention_constants.py EMBANKMENT_MAX_DISTANCE_M
+const EMBANKMENT_ROAD_BUFFER_M = 15; // SYNC: prevention_constants.py EMBANKMENT_ROAD_BUFFER_M
+const EMBANKMENT_SAMPLE_INTERVAL_M = 5; // SYNC: prevention_constants.py EMBANKMENT_SAMPLE_INTERVAL_M
 
 // ---------------------------------------------------------------------
 // Minimum distance from a point to any feature geometry.
@@ -808,7 +1135,7 @@ function checkPointConstraints(point, waterwaysGeoJSON, buildingsGeoJSON, roadsG
     minWaterwayDistance: EMBANKMENT_MIN_DISTANCE_M,
     maxWaterwayDistance: EMBANKMENT_MAX_DISTANCE_M,
     roadClearance: EMBANKMENT_ROAD_BUFFER_M,
-    buildingClearance: 10,
+    buildingClearance: 10, // SYNC: prevention_constants.py EMBANKMENT_BUILDING_CLEARANCE_M
   };
   const geoData = { waterwaysGeoJSON, buildingsGeoJSON, roadsGeoJSON };
   const lngLat = { lng: point.geometry.coordinates[0], lat: point.geometry.coordinates[1] };
@@ -928,12 +1255,50 @@ function validateEmbankmentLine(lineCoords, waterwaysGeoJSON, buildingsGeoJSON, 
 // moves faster and gives far less warning, so it needs its own thresholds
 // instead of silently inheriting these. Supporting a new scenario means
 // adding a key here — no other code below is scenario-specific.
+// Scenarios whose response rules are really ported on the BACKEND too
+// (Backend/ai_response_strategist.SUPPORTED_CAUSE_TYPES). Kept as one
+// list rather than an inline condition: when drainage_failure and
+// dam_release were added server-side, this gate was still hard-coded to
+// river_overflow/rainfall, so the button stayed hidden for two
+// scenarios that actually worked.
+// Every scenario's response actions that behave as a ROAD CLOSURE when
+// added to a plan (they become closedRoads entries, not markers).
+const ROAD_CLOSURE_ACTION_TYPES = ['closeRoad', 'rainRoadClosure', 'damCrossingClosure'];
+
+// One lookup across all four scenarios' response tool lists. An AI
+// proposal carries only its action_type, so resolving it against a
+// single scenario's list silently dropped every other scenario's
+// actions.
+// Formats a number for the plan summary without ever throwing. These
+// lines call .toFixed()/.toLocaleString() straight on backend fields, so
+// one missing field took down the entire page render rather than
+// degrading a single line -- which is exactly what a missing
+// distance_from_dam_km did to every applied AI dam plan.
+function fmtNum(v, digits) {
+  const n = Number(v);
+  if (!isFinite(n)) return '—';
+  return digits === undefined ? n.toLocaleString() : n.toFixed(digits);
+}
+
+function findResponseToolDef(actionType) {
+  return RESPONSE_TOOLS.find(function (t) { return t.key === actionType; })
+    || RAINFALL_RESPONSE_TOOLS.find(function (t) { return t.key === actionType; })
+    || DRAINAGE_FAILURE_RESPONSE_TOOLS.find(function (t) { return t.key === actionType; })
+    || DAM_RELEASE_RESPONSE_TOOLS.find(function (t) { return t.key === actionType; })
+    || null;
+}
+
+const AI_RESPONSE_SUPPORTED_CAUSE_TYPES = ['river_overflow', 'rainfall', 'drainage_failure', 'dam_release'];
+
 const RESPONSE_RULES = {
   river_overflow: {
-    // A road under roughly 20cm of standing water is still driveable.
-    // Below this depth there is nothing to close, and closing it diverts
-    // traffic for no reason. Named so the number is reviewable.
-    IMPASSABLE_ROAD_DEPTH_M: 0.2,
+    // The DEM quantises elevation at 1m (289 distinct values across 298m
+    // of relief), so any threshold below a whole metre is unenforceable —
+    // it silently collapses onto the nearest metre and can never fire.
+    // 20cm ("still driveable") could never trigger; 1m is the shallowest
+    // depth this data can actually distinguish and is also genuinely
+    // impassable for a normal vehicle. Named so the number is reviewable.
+    IMPASSABLE_ROAD_DEPTH_M: 1,
     // How close a click must land to a road to count as "on" that road.
     ROAD_SNAP_MAX_M: 20,
     // A boat launch may sit just beside the water, not only in it.
@@ -946,6 +1311,9 @@ const RESPONSE_RULES = {
     // A camp placed this close to a real school / community building
     // snaps onto it instead of sitting on bare ground beside it.
     SHELTER_SNAP_MAX_M: 80,
+    // How far the merged relief/medical point can be from an existing
+    // evacuation zone and still count as serving it.
+    EVAC_ZONE_EXISTS_MAX_M: 2000,
     // Beyond this a supply truck cannot reach the distribution point.
     // Surfaced as a warning, not a rejection — see resolveSupplyPoint.
     SUPPLY_ROAD_ACCESS_MAX_M: 100,
@@ -967,6 +1335,135 @@ const RESPONSE_RULES = {
     CLOSURE_ON_ROUTE_M: 25,
     // Two actions of the same type closer than this are treated as
     // overlapping and are drawn so they stay tellable apart.
+    SAME_TYPE_OVERLAP_M: 30,
+  },
+
+  // -----------------------------------------------------------------
+  // RAINFALL (pluvial). Independent thresholds from river_overflow —
+  // severity here is a PMD/FFD 24-hour band, not a modeled water level,
+  // and placement is checked against the terrain-derived drainage-risk
+  // layer (Backend/scripts/build_drainage_risk.py), not a flood-extent
+  // polygon around the nullah.
+  // -----------------------------------------------------------------
+  rainfall: {
+    // Minimum PMD band each action needs. A warning is cheap and goes
+    // out early; evacuation and road closure wait for real drainage
+    // exceedance; rescue staging waits for water deep enough to need it.
+    WARNING_MIN_BAND: 'moderate',
+    EVAC_MIN_BAND: 'heavy',
+    ROAD_MIN_BAND: 'heavy',
+    RESCUE_MIN_BAND: 'very_heavy',
+    ROAD_SNAP_MAX_M: 20,
+    // How close a click has to be to a mapped underpass/sag to count as
+    // "at" that low point.
+    LOW_POINT_SNAP_MAX_M: 30,
+    // Simplified alternate-route check for the merged road-closure action
+    // (see resolveRainRoadClosure) — how far out to look for a different
+    // road to divert onto.
+    ALT_ROUTE_SEARCH_M: 150,
+    // A rescue staging point may sit just beside the risk zone, not only
+    // inside it.
+    RESCUE_ADJACENCY_M: 60,
+    // "Deep enough to plausibly need water rescue" — matches the SINK_HIGH_M
+    // threshold (2m) used when the drainage-risk layer was built.
+    RESCUE_MIN_RISK_CLASS: 'high',
+    // How far a medical post / shelter can be from an existing evacuation
+    // zone and still be considered "nearby".
+    EVAC_ZONE_EXISTS_MAX_M: 2000,
+    WARNING_SNAP_MAX_M: 80,
+    SHELTER_SNAP_MAX_M: 80,
+    SAME_TYPE_OVERLAP_M: 30,
+  },
+
+  // -----------------------------------------------------------------
+  // DRAINAGE FAILURE. Genuinely reuses the live flood-depth grid (unlike
+  // rainfall) because this cause type IS the drain/channel network being
+  // overwhelmed — the bathtub-over-terrain model is physically
+  // appropriate here. Every threshold below is still new and specific
+  // to drain-network concepts (culverts, junctions, chronic low points).
+  // -----------------------------------------------------------------
+  drainage_failure: {
+    // How close a click has to land to a road to be considered "at" it.
+    ROAD_SNAP_MAX_M: 20,
+    // Road classes treated as higher-capacity culverts — real backup on
+    // one of these is the flow mismatch worth dispatching a crew for.
+    // Backup on a residential/tertiary culvert is unremarkable.
+    CULVERT_HIGH_CAPACITY_CLASSES: ['trunk', 'primary', 'secondary'],
+    // How close a road point must be to the mapped waterway to count as
+    // a culvert crossing. Distance-based, not an exact line intersection
+    // -- see resolveDrainBlockageClearance for why.
+    CULVERT_WATERWAY_MAX_M: 15,
+    // How far a click can be from a real chronic low point (from the
+    // same terrain-derived layer rainfall uses — the geography does not
+    // change between scenarios) to count as "at" it.
+    LOW_POINT_SNAP_MAX_M: 30,
+    // How far a click can be from a mapped road junction to count as
+    // "at" it — the proxy for manhole/junction nodes (no real sewer
+    // network data exists, so road-graph junctions stand in for it).
+    JUNCTION_SNAP_MAX_M: 25,
+    // A junction needs at least this many connecting road segments to
+    // count as a real intersection rather than a single road vertex.
+    JUNCTION_MIN_DEGREE: 3,
+    // How far out along the nullah to search for a segment that is
+    // genuinely less backed up than the origin, for a bypass path.
+    BYPASS_SEARCH_MAX_M: 500,
+    SAME_TYPE_OVERLAP_M: 30,
+  },
+
+  // -----------------------------------------------------------------
+  // DAM RELEASE. Rawal Dam releases directly into Korang Nullah, which
+  // runs through this exact corridor -- a controlled, actively-managed
+  // event with a documented lead time, unlike every other scenario here.
+  // Every threshold below is new to this scenario; nothing is reused
+  // from river_overflow/rainfall/drainage_failure.
+  // -----------------------------------------------------------------
+  dam_release: {
+    // Rawal Dam's real-world location (Islamabad, on the Korang River,
+    // upstream of this corridor). Sourced from Mapcarta's dam-structure
+    // entry (33.69335N, 73.12413E, elevation 532m — a point on the dam
+    // itself, not the lake centroid, which is what a response plan
+    // actually needs). Cross-checked against Wikipedia's Rawal Lake
+    // coordinate (33.700N, 73.117E), which is close but less precise for
+    // this purpose. Distance from it is still a STRAIGHT-LINE estimate,
+    // not a channel-following distance (no data connects the dam itself
+    // to this DEM), and is labelled as such everywhere it is shown. This
+    // is a public general-reference coordinate, not a surveyed WAPDA
+    // figure — verify against WAPDA/NDMA before relying on it operationally.
+    RAWAL_DAM_LAT: 33.69335,
+    RAWAL_DAM_LON: 73.12413,
+    // Planning-assumption flood-wave speed for a small urban nullah
+    // during a controlled release (general hydrology references put
+    // headwater-stream flood-wave celerity in roughly an 8-15km/h
+    // range). Not a Korang-Nullah-specific measurement.
+    FLOOD_WAVE_SPEED_KMH: 12,
+    // The one real, documented release figure available: WAPDA logged a
+    // 6,283 cusecs discharge to lower the reservoir by two feet. Used
+    // as the reference/default rate, and as the baseline the wave-speed
+    // scaling below is measured against.
+    REFERENCE_DISCHARGE_CUSECS: 6283,
+    // Wave speed scales mildly with discharge relative to the reference
+    // release (more water moves faster), clamped to a plausible range
+    // rather than left unbounded.
+    DISCHARGE_SPEED_MIN_FACTOR: 0.7,
+    DISCHARGE_SPEED_MAX_FACTOR: 1.5,
+    // Time tiers for the evacuation zone, matching the real siren lead
+    // time NDMA/civil-defense advisories describe (~30min) as the first
+    // tier boundary.
+    ARRIVAL_TIER_IMMEDIATE_MIN: 30,
+    ARRIVAL_TIER_SOON_MIN: 120,
+    WARNING_SNAP_MAX_M: 80,
+    // How close a click must be to the mapped waterway to count as a
+    // real footbridge / informal crossing over it.
+    CROSSING_SNAP_MAX_M: 30,
+    // A rally point must be reachable ON FOOT from the water's edge
+    // before the wave gets there -- this is the assumed evacuation pace
+    // (a brisk walk/run under stress, not a sprint) used for that check.
+    WALK_SPEED_KMH: 5,
+    // The walk must fit within this FRACTION of the remaining arrival
+    // time, not all of it -- leaves real decision/reaction time rather
+    // than racing the wave to the second.
+    RALLY_REACTION_FRACTION: 0.5,
+    RALLY_SAFE_CLEARANCE_M: 25,
     SAME_TYPE_OVERLAP_M: 30,
   },
 };
@@ -1308,20 +1805,1119 @@ function findNearbySameType(lat, lon, type, existingMarkers, thresholdM) {
   });
 }
 
+// =======================================================================
+// RAINFALL (pluvial) response validation.
+//
+// Deliberately independent of the river-overflow logic above. Rainfall
+// floods low points anywhere in the sector via urban drainage overwhelm
+// (underpasses, poor-drainage roads, low-lying blocks) — it is NOT tied
+// to the nullah, so it validates against a terrain-derived drainage-risk
+// layer instead of a flood-extent polygon, and severity is a PMD/FFD
+// 24-hour accumulation band instead of a modeled water level.
+// =======================================================================
+const RAINFALL_BAND_ORDER = { light: 1, moderate: 2, heavy: 3, very_heavy: 4, extremely_heavy: 5 };
+const RISK_CLASS_ORDER = { moderate: 1, high: 2, severe: 3 };
+
+function rainfallBandOrder(scenario) {
+  const rb = scenario && scenario.rainfall_band;
+  return (rb && RAINFALL_BAND_ORDER[rb.band]) || 0;
+}
+function rainfallBandAtLeast(scenario, minBand) {
+  return rainfallBandOrder(scenario) >= (RAINFALL_BAND_ORDER[minBand] || 0);
+}
+function rainfallBandLabel(scenario) {
+  const rb = scenario && scenario.rainfall_band;
+  return rb ? rb.label + ' (' + rb.range_label + ')' : 'an unknown band';
+}
+function rainfallBandRejection(scenario, minBand, actionLabel) {
+  return actionLabel + ' needs the forecast to reach ' + minBand.replace(/_/g, ' ') +
+    ' or above. This simulation is ' + rainfallBandLabel(scenario) + '.';
+}
+
+// Real distance from a point to a risk-zone polygon, 0 if inside it.
+function distanceToRiskZoneM(pt, feature) {
+  if (turf.booleanPointInPolygon(pt, feature)) return 0;
+  try {
+    return turf.nearestPointOnLine(turf.polygonToLine(feature), pt, { units: 'meters' }).properties.dist;
+  } catch (err) {
+    return Infinity;
+  }
+}
+
+function riskZonesNear(lat, lon, radiusM, geoData) {
+  const fc = geoData && geoData.drainageRiskGeoJSON;
+  if (!fc || !fc.features) return [];
+  const pt = turf.point([lon, lat]);
+  return fc.features.filter(function (f) { return distanceToRiskZoneM(pt, f) <= radiusM; });
+}
+
+function isPointInsideAnyRiskZone(lat, lon, geoData) {
+  const fc = geoData && geoData.drainageRiskGeoJSON;
+  if (!fc || !fc.features) return null;
+  const pt = turf.point([lon, lat]);
+  for (const f of fc.features) {
+    if (turf.booleanPointInPolygon(pt, f)) return f;
+  }
+  return null;
+}
+
+function nearestLowPoint(lat, lon, maxDistanceM, geoData) {
+  const fc = geoData && geoData.roadLowPointsGeoJSON;
+  if (!fc || !fc.features || fc.features.length === 0) {
+    return { found: false, dataMissing: !fc };
+  }
+  const pt = turf.point([lon, lat]);
+  let best = null;
+  for (const f of fc.features) {
+    const d = turf.distance(pt, turf.point(f.geometry.coordinates), { units: 'meters' });
+    if (!best || d < best.distanceM) {
+      best = { distanceM: d, props: f.properties };
+    }
+  }
+  return Object.assign({ found: best.distanceM <= maxDistanceM, dataMissing: false }, best);
+}
+
+// Buildings, low points, hospitals and drainage-risk overlap inside a
+// zone — the rainfall equivalent of computeEvacuationZoneStats(), built
+// from the risk layer instead of the live flood depth grid.
+function computeRainfallZoneStats(lat, lon, radiusM, geoData) {
+  const stats = {
+    radiusM: radiusM, buildingCount: 0, lowPointCount: 0,
+    maxRiskClass: null, hospitals: [], critical: false,
+  };
+  if (!radiusM || radiusM <= 0) return stats;
+
+  stats.buildingCount = countBuildingsWithin(lat, lon, radiusM, geoData);
+  const center = turf.point([lon, lat]);
+
+  const riskFc = geoData.drainageRiskGeoJSON;
+  if (riskFc && riskFc.features) {
+    for (const f of riskFc.features) {
+      if (distanceToRiskZoneM(center, f) > radiusM) continue;
+      const cls = f.properties.risk_class;
+      if (!stats.maxRiskClass || RISK_CLASS_ORDER[cls] > RISK_CLASS_ORDER[stats.maxRiskClass]) stats.maxRiskClass = cls;
+    }
+  }
+
+  const lowFc = geoData.roadLowPointsGeoJSON;
+  if (lowFc && lowFc.features) {
+    for (const f of lowFc.features) {
+      if (turf.distance(center, turf.point(f.geometry.coordinates), { units: 'meters' }) <= radiusM) stats.lowPointCount++;
+    }
+  }
+
+  const facilities = geoData.facilitiesGeoJSON;
+  if (facilities && facilities.features) {
+    for (const f of facilities.features) {
+      const amenity = f.properties && f.properties.amenity;
+      if (EVAC_HOSPITAL_AMENITIES.indexOf(amenity) === -1) continue;
+      const c = featureCentroidLonLat(f);
+      if (!c) continue;
+      if (turf.distance(center, turf.point(c), { units: 'meters' }) <= radiusM) {
+        stats.hospitals.push((f.properties && f.properties.name) || ('Unnamed ' + amenity));
+      }
+    }
+  }
+  stats.critical = stats.hospitals.length > 0;
+  return stats;
+}
+
+function requireOutsideRiskZones(lngLat, geoData, siteNoun) {
+  if (!geoData.drainageRiskGeoJSON) {
+    return { accepted: false, reason: 'The drainage-risk layer has not loaded — can\'t confirm this is clear of a risk zone.' };
+  }
+  const inside = isPointInsideAnyRiskZone(lngLat.lat, lngLat.lng, geoData);
+  if (inside) {
+    return {
+      accepted: false,
+      reason: 'That point is inside a ' + inside.properties.risk_class + ' drainage-risk zone — a ' + siteNoun + ' has to be on ground that stays dry.',
+    };
+  }
+  return null;
+}
+
+// A medical post / shelter exists to serve an evacuation zone, so one
+// has to already be in the plan and within reach.
+function requireNearRainfallEvacZone(lngLat, geoData, rules) {
+  const zones = (geoData.markers || []).filter(function (m) { return m.type === 'rainEvacZone'; });
+  if (zones.length === 0) {
+    return { rejection: { accepted: false, reason: 'Add a priority evacuation zone first — this action exists to serve one.' } };
+  }
+  const pt = turf.point([lngLat.lng, lngLat.lat]);
+  let nearestM = Infinity;
+  zones.forEach(function (z) {
+    const d = turf.distance(pt, turf.point([z.lon, z.lat]), { units: 'meters' });
+    if (d < nearestM) nearestM = d;
+  });
+  if (nearestM > rules.EVAC_ZONE_EXISTS_MAX_M) {
+    return {
+      rejection: {
+        accepted: false,
+        reason: 'The nearest evacuation zone is ' + Math.round(nearestM) + 'm away — too far to serve it (needs to be within ' + rules.EVAC_ZONE_EXISTS_MAX_M + 'm).',
+      },
+    };
+  }
+  return { nearestZoneM: nearestM };
+}
+
+function requireOpenRoad(lngLat, geoData, rules) {
+  const road = nearestRoad(lngLat.lat, lngLat.lng, rules.ROAD_SNAP_MAX_M, geoData);
+  if (road.dataMissing) {
+    return { rejection: { accepted: false, reason: 'Road data has not loaded.' } };
+  }
+  if (!road.found) {
+    return { rejection: { accepted: false, reason: 'No road within ' + rules.ROAD_SNAP_MAX_M + 'm — this must sit on an open road.' } };
+  }
+  const onClosedRoad = (geoData.closedRoads || []).some(function (r) {
+    if (r.lat === undefined || r.lat === null) return false;
+    return turf.distance(turf.point([road.lon, road.lat]), turf.point([r.lon, r.lat]), { units: 'meters' }) <= rules.SAME_TYPE_OVERLAP_M;
+  });
+  if (onClosedRoad) {
+    return { rejection: { accepted: false, reason: roadDescription(road) + ' is closed in this plan — needs to be on an open road.' } };
+  }
+  return { road: road };
+}
+
+// ---------------------------------------------------------------------
+// 1. Warning announcement — anywhere reachable, gated on band only.
+// ---------------------------------------------------------------------
+function resolveRainWarning(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  if (!rainfallBandAtLeast(scenario, 'moderate')) {
+    return { accepted: false, reason: rainfallBandRejection(scenario, 'moderate', 'A warning broadcast') };
+  }
+  const rules = getResponseRules(scenario);
+  const candidate = nearestFacility(lngLat.lat, lngLat.lng, WARNING_SNAP_AMENITIES, geoData, rules.WARNING_SNAP_MAX_M);
+  const snapped = candidate.found ? candidate : null;
+  const site = snapped || { lat: lngLat.lat, lon: lngLat.lng };
+  return {
+    accepted: true,
+    payload: {
+      lng: site.lon, lat: site.lat,
+      snappedFacilityName: snapped ? facilityDescription(snapped) : null,
+      snappedFacilityAmenity: snapped ? snapped.amenity : null,
+      snapDistanceM: snapped ? snapped.distanceM : null,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 2. Priority evacuation zone — heavy+, must overlap a risk polygon.
+// ---------------------------------------------------------------------
+function resolveRainEvacZone(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  if (!rainfallBandAtLeast(scenario, 'heavy')) {
+    return { accepted: false, reason: rainfallBandRejection(scenario, 'heavy', 'A priority evacuation zone') };
+  }
+  if (!geoData.drainageRiskGeoJSON) {
+    return { accepted: false, reason: 'The drainage-risk layer has not loaded — can\'t confirm this overlaps a risk zone.' };
+  }
+  const inside = isPointInsideAnyRiskZone(lngLat.lat, lngLat.lng, geoData);
+  if (!inside) {
+    return {
+      accepted: false,
+      reason: 'That point does not overlap a mapped drainage-risk zone (orange/red on the map). Rainfall floods pool at specific low points, not the whole sector.',
+    };
+  }
+  return {
+    accepted: true,
+    payload: { lng: lngLat.lng, lat: lngLat.lat, zoneClass: inside.properties.risk_class, zoneMaxSinkM: inside.properties.max_sink_m },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 3. Road closure & diversion — merged action. Heavy+, must sit at a
+//    flagged underpass/low point. The full directed-graph upstream check
+//    the river-overflow diversion tool runs needs a second click and a
+//    network endpoint; here the same idea is answered with a fast
+//    synchronous probe (a different road within ALT_ROUTE_SEARCH_M),
+//    which is adequate for a planning-tool demo rather than live
+//    dispatch.
+// ---------------------------------------------------------------------
+function resolveRainRoadClosure(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+  if (!rainfallBandAtLeast(scenario, 'heavy')) {
+    return { accepted: false, reason: rainfallBandRejection(scenario, 'heavy', 'A road closure') };
+  }
+
+  const road = nearestRoad(lngLat.lat, lngLat.lng, rules.ROAD_SNAP_MAX_M, geoData);
+  if (road.dataMissing) return { accepted: false, reason: 'Road data has not loaded.' };
+  if (!road.found) {
+    return { accepted: false, reason: 'That click is ' + Math.round(road.distanceM) + 'm from the nearest road — click directly on the road.' };
+  }
+
+  const low = nearestLowPoint(road.lat, road.lon, rules.LOW_POINT_SNAP_MAX_M, geoData);
+  if (low.dataMissing) return { accepted: false, reason: 'The road low-point layer has not loaded.' };
+  if (!low.found) {
+    return {
+      accepted: false,
+      reason: roadDescription(road) + ' is not flagged as an underpass or low point in the drainage-risk layer (blue dots) — rainfall floods pool at specific points, not along every road.',
+    };
+  }
+
+  const already = (geoData.closedRoads || []).some(function (r) {
+    if (r.lat === undefined || r.lat === null) return false;
+    return turf.distance(turf.point([road.lon, road.lat]), turf.point([r.lon, r.lat]), { units: 'meters' }) <= rules.SAME_TYPE_OVERLAP_M;
+  });
+  if (already) {
+    return { accepted: false, reason: roadDescription(road) + ' is already closed in this plan at that point.' };
+  }
+
+  let hasAlternate = false;
+  for (const brng of [0, 90, 180, 270]) {
+    const probe = turf.destination(turf.point([road.lon, road.lat]), rules.ALT_ROUTE_SEARCH_M / 1000, brng, { units: 'kilometers' });
+    const r2 = nearestRoad(probe.geometry.coordinates[1], probe.geometry.coordinates[0], rules.ALT_ROUTE_SEARCH_M, geoData);
+    if (r2.found && (r2.u !== road.u || r2.v !== road.v)) { hasAlternate = true; break; }
+  }
+
+  return {
+    accepted: true,
+    payload: {
+      lng: road.lon, lat: road.lat,
+      roadName: road.name, roadHighwayType: road.highwayType, roadDistanceM: road.distanceM,
+      roadU: road.u, roadV: road.v,
+      lowPointKind: low.props.kind, dropM: low.props.drop_m, sinkDepthM: low.props.sink_depth_m,
+      hasAlternate: hasAlternate,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 4. Water rescue staging point — very_heavy ONLY, adjacent to a
+//    High/Severe risk zone.
+// ---------------------------------------------------------------------
+function resolveRainWaterRescue(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+  if (!rainfallBandAtLeast(scenario, 'very_heavy')) {
+    return { accepted: false, reason: rainfallBandRejection(scenario, 'very_heavy', 'A water rescue staging point') };
+  }
+  if (!geoData.drainageRiskGeoJSON) {
+    return { accepted: false, reason: 'The drainage-risk layer has not loaded.' };
+  }
+  const nearby = riskZonesNear(lngLat.lat, lngLat.lng, rules.RESCUE_ADJACENCY_M, geoData);
+  const deepEnough = nearby.filter(function (f) {
+    return RISK_CLASS_ORDER[f.properties.risk_class] >= RISK_CLASS_ORDER[rules.RESCUE_MIN_RISK_CLASS];
+  });
+  if (deepEnough.length === 0) {
+    return {
+      accepted: false,
+      reason: nearby.length > 0
+        ? 'The nearest risk zone here is only "' + nearby[0].properties.risk_class + '" — not deep enough to plausibly need water rescue. Needs a "' + rules.RESCUE_MIN_RISK_CLASS + '" zone within ' + rules.RESCUE_ADJACENCY_M + 'm.'
+        : 'No drainage-risk zone within ' + rules.RESCUE_ADJACENCY_M + 'm of this point.',
+    };
+  }
+  deepEnough.sort(function (a, b) { return RISK_CLASS_ORDER[b.properties.risk_class] - RISK_CLASS_ORDER[a.properties.risk_class]; });
+  const best = deepEnough[0];
+  return {
+    accepted: true,
+    payload: { lng: lngLat.lng, lat: lngLat.lat, zoneClass: best.properties.risk_class, zoneMaxSinkM: best.properties.max_sink_m, zoneId: best.properties.zone_id },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 5. Medical / first-aid post — needs a nearby evac zone, outside every
+//    risk zone, on an open road.
+// ---------------------------------------------------------------------
+function resolveRainMedicalPost(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const zoneCheck = requireNearRainfallEvacZone(lngLat, geoData, rules);
+  if (zoneCheck.rejection) return zoneCheck.rejection;
+
+  const riskRejection = requireOutsideRiskZones(lngLat, geoData, 'medical post');
+  if (riskRejection) return riskRejection;
+
+  const roadCheck = requireOpenRoad(lngLat, geoData, rules);
+  if (roadCheck.rejection) return roadCheck.rejection;
+  const road = roadCheck.road;
+
+  const hospital = nearestFacility(lngLat.lat, lngLat.lng, EVAC_HOSPITAL_AMENITIES, geoData);
+  return {
+    accepted: true,
+    payload: {
+      lng: lngLat.lng, lat: lngLat.lat,
+      nearestZoneM: zoneCheck.nearestZoneM,
+      roadName: road.name, roadHighwayType: road.highwayType, roadDistanceM: road.distanceM,
+      nearestHospitalName: hospital.distanceM !== null ? facilityDescription(hospital) : null,
+      nearestHospitalM: hospital.distanceM,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 6. Relief camp / shelter — same placement rule as the medical post.
+// ---------------------------------------------------------------------
+function resolveRainReliefCamp(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const zoneCheck = requireNearRainfallEvacZone(lngLat, geoData, rules);
+  if (zoneCheck.rejection) return zoneCheck.rejection;
+
+  const riskRejection = requireOutsideRiskZones(lngLat, geoData, 'shelter');
+  if (riskRejection) return riskRejection;
+
+  const roadCheck = requireOpenRoad(lngLat, geoData, rules);
+  if (roadCheck.rejection) return roadCheck.rejection;
+  const road = roadCheck.road;
+
+  let snapped = null;
+  const candidate = nearestFacility(lngLat.lat, lngLat.lng, SHELTER_AMENITIES, geoData, rules.SHELTER_SNAP_MAX_M);
+  if (candidate.found) {
+    const cInside = isPointInsideAnyRiskZone(candidate.lat, candidate.lon, geoData);
+    if (!cInside) snapped = candidate;
+  }
+  const site = snapped || { lat: lngLat.lat, lon: lngLat.lng };
+
+  return {
+    accepted: true,
+    payload: {
+      lng: site.lon, lat: site.lat,
+      nearestZoneM: zoneCheck.nearestZoneM,
+      roadName: road.name, roadHighwayType: road.highwayType, roadDistanceM: road.distanceM,
+      snappedFacilityName: snapped ? facilityDescription(snapped) : null,
+      snappedFacilityAmenity: snapped ? snapped.amenity : null,
+      snapDistanceM: snapped ? snapped.distanceM : null,
+    },
+  };
+}
+
 // ---------------------------------------------------------------------
 // Shared precondition for every response placement: a supported
 // scenario, and the live depth grid actually loaded and current.
 // ---------------------------------------------------------------------
+// =======================================================================
+// PLAN REPORT — plain, printable export of whatever has been placed.
+// Works for any scenario; it only reads markers/closures that already
+// exist, so a scenario with no validated actions yet simply produces an
+// empty report rather than needing special-casing here.
+// =======================================================================
+function responseToolDef(key) {
+  return RESPONSE_TOOLS.find(function (t) { return t.key === key; })
+    || RAINFALL_RESPONSE_TOOLS.find(function (t) { return t.key === key; })
+    || DRAINAGE_FAILURE_RESPONSE_TOOLS.find(function (t) { return t.key === key; })
+    || DAM_RELEASE_RESPONSE_TOOLS.find(function (t) { return t.key === key; })
+    || null;
+}
+function responseToolLabel(key) {
+  const t = responseToolDef(key);
+  return t ? t.label : key;
+}
+function responseToolEmoji(key) {
+  const t = responseToolDef(key);
+  return t ? t.emoji : '\u{1F4CC}';
+}
+
+// Turns a camelCase info key into a plain label — generic, so it covers
+// every action type without a per-type branch (roadName -> "Road name",
+// depthM -> "Depth (m)", hasAlternate -> "Has alternate").
+function humanizeInfoKey(key) {
+  var label = key.replace(/([A-Z])/g, ' $1').trim();
+  label = label.charAt(0).toUpperCase() + label.slice(1);
+  if (/ M$/.test(label)) label = label.slice(0, -2) + ' (m)';
+  return label.toLowerCase().replace(/^./, function (c) { return c.toUpperCase(); });
+}
+function formatInfoLine(key, val) {
+  if (val === null || val === undefined || val === '') return null;
+  if (Array.isArray(val)) {
+    if (val.length === 0) return null;
+    return humanizeInfoKey(key) + ': ' + val.join(', ');
+  }
+  if (typeof val === 'boolean') return humanizeInfoKey(key) + ': ' + (val ? 'Yes' : 'No');
+  if (typeof val === 'object') return null; // nested objects aren't printable facts
+  return humanizeInfoKey(key) + ': ' + val;
+}
+
+function buildMarkerDetailLines(m) {
+  const lines = [];
+  const toolDef = responseToolDef(m.type);
+  if (toolDef && m.params) {
+    const p = formatParams(toolDef, m.params);
+    if (p) lines.push(p);
+  }
+  if (m.info && typeof m.info === 'object') {
+    Object.keys(m.info).forEach(function (k) {
+      const line = formatInfoLine(k, m.info[k]);
+      if (line) lines.push(line);
+    });
+  }
+  return lines;
+}
+
+function buildClosureDetailLines(r) {
+  const lines = [];
+  if (r.roadName) lines.push('Road: ' + r.roadName);
+  else if (r.roadHighwayType) lines.push('Road type: ' + String(r.roadHighwayType).replace(/_/g, ' '));
+  if (r.depthM !== undefined && r.depthM !== null) lines.push('Water depth: ' + formatDepth(r.depthM));
+  if (r.durationHr) lines.push('Expected duration: ' + r.durationHr + 'h');
+  if (r.lowPointKind) lines.push('Low point type: ' + (r.lowPointKind === 'underpass' ? 'Underpass' : 'Road sag'));
+  if (r.dropM !== undefined && r.dropM !== null) lines.push('Drop: ' + r.dropM + 'm');
+  if (r.hasAlternate !== undefined && r.hasAlternate !== null) lines.push('Alternate route: ' + (r.hasAlternate ? 'Yes' : 'No'));
+  return lines;
+}
+
+// Flat list of every placed response action, regardless of whether it
+// is a marker or a road closure — the report does not care which
+// internal bucket it lives in.
+function buildReportItems(markers, closedRoads) {
+  const items = [];
+  markers.filter(function (m) { return m.planType === 'response'; }).forEach(function (m) {
+    items.push({
+      type: m.type,
+      label: m.label || responseToolLabel(m.type),
+      emoji: m.emoji || responseToolEmoji(m.type),
+      lat: m.lat, lon: m.lon,
+      detailLines: buildMarkerDetailLines(m),
+    });
+  });
+  (closedRoads || []).forEach(function (r) {
+    const type = r.actionType || 'closeRoad';
+    items.push({
+      type: type,
+      label: responseToolLabel(type),
+      emoji: responseToolEmoji(type),
+      lat: r.lat, lon: r.lon,
+      detailLines: buildClosureDetailLines(r),
+    });
+  });
+  return items;
+}
+
+function buildReportCounts(items) {
+  const counts = {};
+  items.forEach(function (it) {
+    if (!counts[it.type]) counts[it.type] = { label: it.label, emoji: it.emoji, count: 0 };
+    counts[it.type].count++;
+  });
+  return Object.keys(counts).map(function (k) { return counts[k]; }).sort(function (a, b) { return b.count - a.count; });
+}
+
+function reportScenarioLine(scenario) {
+  const base = scenarioLabel(scenario);
+  if (scenario && scenario.cause_type === 'rainfall') {
+    return base + ' \u2014 ' + rainfallBandLabel(scenario);
+  }
+  if (scenario && scenario.water_level_m !== undefined) {
+    return base + ' \u2014 ' + levelText(scenario.water_level_m);
+  }
+  return base;
+}
+
+function buildReportText(scenario, items, counts) {
+  const lines = [];
+  lines.push('MOHAFIZ \u2014 RESPONSE PLAN REPORT');
+  lines.push('Scenario: ' + reportScenarioLine(scenario));
+  lines.push('Generated: ' + new Date().toLocaleString());
+  lines.push('');
+  lines.push('SUMMARY (' + items.length + ' action' + (items.length === 1 ? '' : 's') + ' total)');
+  counts.forEach(function (c) {
+    lines.push('  ' + c.emoji + ' ' + c.label + ': ' + c.count);
+  });
+  lines.push('');
+  lines.push('ACTIONS');
+  items.forEach(function (it, i) {
+    lines.push('');
+    lines.push((i + 1) + '. ' + it.emoji + ' ' + it.label);
+    lines.push('   Location: ' + it.lat.toFixed(6) + ', ' + it.lon.toFixed(6));
+    it.detailLines.forEach(function (d) { lines.push('   ' + d); });
+  });
+  lines.push('');
+  return lines.join('\n');
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function buildReportHtml(scenario, items, counts) {
+  var rows = items.map(function (it, i) {
+    var details = it.detailLines.map(function (d) { return '<div>' + escapeHtml(d) + '</div>'; }).join('');
+    return '<div class="action">' +
+      '<div class="action-title">' + (i + 1) + '. ' + it.emoji + ' ' + escapeHtml(it.label) + '</div>' +
+      '<div class="loc">Location: ' + it.lat.toFixed(6) + ', ' + it.lon.toFixed(6) + '</div>' +
+      '<div class="details">' + details + '</div>' +
+      '</div>';
+  }).join('');
+
+  var summary = counts.map(function (c) {
+    return '<div class="summary-row"><span>' + c.emoji + ' ' + escapeHtml(c.label) + '</span><b>' + c.count + '</b></div>';
+  }).join('');
+
+  return '<!doctype html><html><head><meta charset="utf-8"><title>Mohafiz Response Plan Report</title><style>' +
+    'body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;color:#0f172a;padding:32px;max-width:720px;margin:0 auto;}' +
+    'h1{font-size:18px;margin:0 0 4px;}' +
+    '.meta{color:#475569;font-size:12.5px;margin-bottom:20px;}' +
+    'h2{font-size:13px;text-transform:uppercase;letter-spacing:.03em;color:#334155;border-bottom:1px solid #e2e8f0;padding-bottom:4px;margin-top:24px;}' +
+    '.summary-row{display:flex;justify-content:space-between;padding:3px 0;font-size:13px;}' +
+    '.action{padding:10px 0;border-bottom:1px solid #f1f5f9;}' +
+    '.action-title{font-weight:700;font-size:13.5px;}' +
+    '.loc{color:#64748b;font-size:11.5px;font-family:ui-monospace,monospace;margin-top:2px;}' +
+    '.details{margin-top:4px;font-size:12px;color:#334155;}' +
+    '.details div{margin-top:1px;}' +
+    '@media print{body{padding:12px;}}' +
+    '</style></head><body>' +
+    '<h1>Mohafiz \u2014 Response Plan Report</h1>' +
+    '<div class="meta">Scenario: ' + escapeHtml(reportScenarioLine(scenario)) + '<br/>Generated: ' + escapeHtml(new Date().toLocaleString()) + '</div>' +
+    '<h2>Summary (' + items.length + ' action' + (items.length === 1 ? '' : 's') + ' total)</h2>' +
+    summary +
+    '<h2>Actions</h2>' +
+    rows +
+    '</body></html>';
+}
+
+
+// =======================================================================
+// DRAINAGE FAILURE response validation.
+//
+// About the storm-drain network being overwhelmed (culverts, manholes,
+// pumps) — not a river polygon, not dispersed urban ponding. Genuinely
+// reuses the live flood-depth grid (isPointInFloodExtent / floodGrid),
+// because for THIS cause type the bathtub-over-terrain model IS the
+// right physics: water is backing up through the channel/drain network,
+// which is exactly what that grid measures. Every rule below is new.
+// =======================================================================
+
+// Road-graph junction nodes, standing in for manholes: no real sewer
+// network data exists, so intersections of 3+ mapped roads are the
+// defensible proxy (manholes cluster at real intersections). Computed
+// once from roadsGeoJSON's own u/v node ids and cached — the road
+// network does not change during a session.
+let _junctionCache = null;
+let _junctionCacheSource = null;
+function roadJunctions(geoData) {
+  const roads = geoData && geoData.roadsGeoJSON;
+  if (!roads || !roads.features) return [];
+  if (_junctionCacheSource === roads) return _junctionCache;
+
+  const byNode = {};
+  roads.features.forEach(function (f) {
+    const coords = f.geometry && f.geometry.coordinates;
+    const u = f.properties && f.properties.u;
+    const v = f.properties && f.properties.v;
+    if (!coords || coords.length < 2 || u === undefined || v === undefined) return;
+    if (!byNode[u]) byNode[u] = { id: u, lon: coords[0][0], lat: coords[0][1], degree: 0 };
+    if (!byNode[v]) byNode[v] = { id: v, lon: coords[coords.length - 1][0], lat: coords[coords.length - 1][1], degree: 0 };
+    byNode[u].degree++;
+    byNode[v].degree++;
+  });
+
+  _junctionCache = Object.keys(byNode).map(function (k) { return byNode[k]; });
+  _junctionCacheSource = roads;
+  return _junctionCache;
+}
+
+function nearestJunction(lat, lon, maxDistanceM, minDegree, geoData) {
+  const junctions = roadJunctions(geoData);
+  const pt = turf.point([lon, lat]);
+  let best = null;
+  for (const j of junctions) {
+    if (j.degree < minDegree) continue;
+    const d = turf.distance(pt, turf.point([j.lon, j.lat]), { units: 'meters' });
+    if (!best || d < best.distanceM) best = { distanceM: d, lat: j.lat, lon: j.lon, degree: j.degree };
+  }
+  if (!best) return { found: false };
+  return Object.assign({ found: best.distanceM <= maxDistanceM }, best);
+}
+
+// ---------------------------------------------------------------------
+// 1. Blockage / debris clearance — a real culvert (a road running close
+//    to the mapped waterway) that is backing up despite being a
+//    high-capacity road class. That mismatch (rated for more than it is
+//    carrying) is the signal, not water alone — a low-capacity culvert
+//    with the same water is expected behaviour, not a blockage.
+//
+// Deliberately DISTANCE-based (both to the road and to the waterway),
+// not an exact turf.lineIntersect crossing test: real road and waterway
+// centrelines are digitised independently and routinely pass a few
+// metres apart even at a genuine culvert, so requiring an exact
+// geometric intersection produces false negatives at real culverts and
+// is fragile at junctions where several close-together road segments
+// (e.g. a dual carriageway) can cause the nearest-road pick to land on
+// a sibling segment that never crosses the line at all. Proximity to
+// both features is what "at the culvert" actually means here, and it
+// matches how every other waterway-based check in this codebase already
+// works (e.g. the prevention actions' WATERWAY_SNAP_MAX_M).
+// ---------------------------------------------------------------------
+function resolveDrainBlockageClearance(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const road = nearestRoad(lngLat.lat, lngLat.lng, rules.ROAD_SNAP_MAX_M, geoData);
+  if (road.dataMissing) return { accepted: false, reason: 'Road data has not loaded.' };
+  if (!road.found) {
+    return { accepted: false, reason: 'That click is ' + Math.round(road.distanceM) + 'm from the nearest road — click where a road crosses the nullah.' };
+  }
+
+  const waterways = geoData.waterwaysGeoJSON;
+  if (!waterways || !waterways.features || waterways.features.length === 0) {
+    return { accepted: false, reason: 'Waterway data has not loaded — cannot confirm this is a culvert.' };
+  }
+  const roadPt = turf.point([road.lon, road.lat]);
+  const nearWaterway = turf.nearestPointOnLine(waterways, roadPt, { units: 'meters' });
+  if (nearWaterway.properties.dist > rules.CULVERT_WATERWAY_MAX_M) {
+    return {
+      accepted: false,
+      reason: roadDescription(road) + ' is ' + Math.round(nearWaterway.properties.dist) + 'm from the mapped nullah — too far to be this culvert. Click where a road crosses/runs beside the blue waterway line.',
+    };
+  }
+
+  const flood = isPointInFloodExtent(road.lat, road.lon, scenario, geoData);
+  if (!flood.ok) return { accepted: false, reason: 'That culvert ' + flood.reason + '.' };
+  if (!flood.inFlood) {
+    return { accepted: false, reason: 'No water is piling up at this culvert — nothing to clear.' };
+  }
+
+  let highwayClass = road.highwayType;
+  const isHighCapacity = rules.CULVERT_HIGH_CAPACITY_CLASSES.indexOf(highwayClass) !== -1;
+  if (!isHighCapacity) {
+    return {
+      accepted: false,
+      reason: 'This culvert carries a ' + amenityLabel(highwayClass) + ' road (lower capacity by design) — some backup here is expected, not a capacity mismatch worth dispatching a crew for. Look for a trunk/primary/secondary culvert that is backing up instead.',
+    };
+  }
+
+  return {
+    accepted: true,
+    payload: {
+      lng: road.lon, lat: road.lat,
+      roadName: road.name, roadHighwayType: highwayClass, highwayClass: highwayClass,
+      depthM: flood.depth_m,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 2. Emergency drainage crew / pump deployment — pre-positioned at a
+//    known chronic low point, BEFORE water necessarily peaks there.
+//    (No real pump-station data exists, so that half of the spec is
+//    intentionally out of scope rather than invented.)
+// ---------------------------------------------------------------------
+function resolveDrainPumpDeployment(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const low = nearestLowPoint(lngLat.lat, lngLat.lng, rules.LOW_POINT_SNAP_MAX_M, geoData);
+  if (low.dataMissing) return { accepted: false, reason: 'The chronic low-point layer has not loaded.' };
+  if (!low.found) {
+    return { accepted: false, reason: 'That is not a known chronic low point — click a flagged low point (blue dot on the map).' };
+  }
+
+  const flood = isPointInFloodExtent(lngLat.lat, lngLat.lng, scenario, geoData);
+  const currentDepthM = (flood.ok && flood.inFlood) ? flood.depth_m : 0;
+
+  return {
+    accepted: true,
+    payload: {
+      lng: lngLat.lng, lat: lngLat.lat,
+      lowPointKind: low.props.kind, dropM: low.props.drop_m, currentDepthM: currentDepthM,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 3. Sewer / manhole overflow — a real road-junction node (proxy for a
+//    manhole) where water is actually surfacing. Distinct from an
+//    ordinary flood hazard: this carries a contamination warning.
+// ---------------------------------------------------------------------
+function resolveDrainSewerOverflow(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const junction = nearestJunction(lngLat.lat, lngLat.lng, rules.JUNCTION_SNAP_MAX_M, rules.JUNCTION_MIN_DEGREE, geoData);
+  if (!junction.found) {
+    return {
+      accepted: false,
+      reason: junction.distanceM !== undefined
+        ? 'That is ' + Math.round(junction.distanceM) + 'm from the nearest road junction — click directly on a real intersection (3+ connecting roads).'
+        : 'No mapped road junction found near that point.',
+    };
+  }
+
+  const flood = isPointInFloodExtent(junction.lat, junction.lon, scenario, geoData);
+  if (!flood.ok) return { accepted: false, reason: 'That junction ' + flood.reason + '.' };
+  if (!flood.inFlood) {
+    return { accepted: false, reason: 'No water is registering at this junction — nothing overflowing to flag.' };
+  }
+
+  return {
+    accepted: true,
+    payload: { lng: junction.lon, lat: junction.lat, junctionDegree: junction.degree, depthM: flood.depth_m },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 4. Standing water / vector-control — must be currently wet; the
+//    72h+ persistence threshold (the standard window before mosquito
+//    larvae reach adulthood) is enforced by the existing generic
+//    numeric-field validator via the durationHr field's min:72, not
+//    duplicated here.
+// ---------------------------------------------------------------------
+function resolveDrainVectorControl(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const flood = isPointInFloodExtent(lngLat.lat, lngLat.lng, scenario, geoData);
+  if (!flood.ok) return { accepted: false, reason: 'That point ' + flood.reason + '.' };
+  if (!flood.inFlood) {
+    return { accepted: false, reason: 'No standing water at that point — there is nothing to flag for vector control.' };
+  }
+  return { accepted: true, payload: { lng: lngLat.lng, lat: lngLat.lat, depthM: flood.depth_m } };
+}
+
+// ---------------------------------------------------------------------
+// 5. Temporary diversion / bypass — connects a currently flooded point
+//    to the nearest point ALONG THE WATERWAY that is genuinely less
+//    backed up (a real capacity gradient).
+//
+// Scans waterway VERTICES within the search radius across every mapped
+// waterway feature, not just the single segment nearest the origin.
+// waterways.geojson digitises the nullah as ~215 separate short
+// LineString pieces, not one continuous line — walking outward along
+// only the origin's own nearest piece can exhaust that piece's length
+// well before reaching the intended search radius, so a genuinely
+// closer/shallower point on the NEXT piece downstream would never be
+// considered. Scanning every feature's vertices treats the network as
+// what it physically is: one connected channel.
+// ---------------------------------------------------------------------
+function resolveDrainBypass(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const origin = isPointInFloodExtent(lngLat.lat, lngLat.lng, scenario, geoData);
+  if (!origin.ok) return { accepted: false, reason: 'That point ' + origin.reason + '.' };
+  if (!origin.inFlood) {
+    return { accepted: false, reason: 'That point is not currently flooded — a bypass connects a flooded low point to somewhere it can drain, not dry ground.' };
+  }
+
+  const waterways = geoData.waterwaysGeoJSON;
+  if (!waterways || !waterways.features || waterways.features.length === 0) {
+    return { accepted: false, reason: 'Waterway data has not loaded — cannot find a bypass target.' };
+  }
+  const originPt = turf.point([lngLat.lng, lngLat.lat]);
+
+  let best = null;
+  const seen = new Set();
+  for (const wf of waterways.features) {
+    if (!wf.geometry || wf.geometry.type !== 'LineString') continue;
+    for (const [clon, clat] of wf.geometry.coordinates) {
+      const key = clon + ',' + clat;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const distM = turf.distance(originPt, turf.point([clon, clat]), { units: 'meters' });
+      if (distM > rules.BYPASS_SEARCH_MAX_M) continue;
+      if (best && distM >= best.distanceM) continue;
+      const cf = isPointInFloodExtent(clat, clon, scenario, geoData);
+      if (!cf.ok) continue;
+      const candDepth = cf.inFlood ? cf.depth_m : 0;
+      if (candDepth < origin.depth_m) {
+        best = { lon: clon, lat: clat, depthM: candDepth, distanceM: distM };
+      }
+    }
+  }
+
+  if (!best) {
+    return {
+      accepted: false,
+      reason: 'No functioning drain segment found within ' + rules.BYPASS_SEARCH_MAX_M + 'm along the nullah — the whole nearby channel is equally backed up, so there is nowhere to bypass to yet.',
+    };
+  }
+
+  return {
+    accepted: true,
+    payload: {
+      lng: lngLat.lng, lat: lngLat.lat,
+      originDepthM: origin.depth_m,
+      destLng: best.lon, destLat: best.lat, destDepthM: best.depthM, distanceM: best.distanceM,
+      bypassLine: [[lngLat.lng, lngLat.lat], [best.lon, best.lat]],
+    },
+  };
+}
+
+// =======================================================================
+// DAM RELEASE response validation.
+//
+// Built entirely around real, documented lead time: Rawal Dam releases
+// into Korang Nullah with sirens sounded ~30 minutes before gates open
+// and an announced opening time/duration. That means, unlike every other
+// scenario here, there is a genuine countdown to compute rather than a
+// binary "is this point wet" check -- so every action below centres on
+// arrival-time math, not depth or a risk-zone layer.
+// =======================================================================
+
+function haversineKm(lat1, lon1, lat2, lon2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function isWithinModeledArea(lat, lon, geoData) {
+  return !!floodGridIndex(lat, lon, geoData && geoData.floodGrid);
+}
+
+// The most recently placed release-rate tracking marker drives the
+// countdown everywhere else -- placing a new one with a different
+// discharge rate immediately changes what every subsequent placement
+// computes, which is the whole point of Action 5.
+function currentDischargeCusecs(geoData, rules) {
+  const trackers = (geoData.markers || []).filter(function (m) { return m.type === 'damReleaseTracking'; });
+  if (trackers.length === 0) return rules.REFERENCE_DISCHARGE_CUSECS;
+  const latest = trackers.reduce(function (a, b) { return a._uid > b._uid ? a : b; });
+  const cusecs = latest.params && Number(latest.params.dischargeCusecs);
+  return cusecs > 0 ? cusecs : rules.REFERENCE_DISCHARGE_CUSECS;
+}
+
+// Straight-line distance from Rawal Dam, and the estimated minutes for
+// the release wave to reach that point, given the current discharge
+// rate. This is the countdown every dam-release action is built around.
+function damArrival(lat, lon, dischargeCusecs, rules) {
+  const distanceKm = haversineKm(rules.RAWAL_DAM_LAT, rules.RAWAL_DAM_LON, lat, lon);
+  const factor = Math.min(rules.DISCHARGE_SPEED_MAX_FACTOR,
+    Math.max(rules.DISCHARGE_SPEED_MIN_FACTOR, dischargeCusecs / rules.REFERENCE_DISCHARGE_CUSECS));
+  const speedKmh = rules.FLOOD_WAVE_SPEED_KMH * factor;
+  const minutes = (distanceKm / speedKmh) * 60;
+  return { distanceKm: distanceKm, minutes: minutes, speedKmh: speedKmh };
+}
+
+function arrivalTier(minutes, rules) {
+  if (minutes < rules.ARRIVAL_TIER_IMMEDIATE_MIN) return 'immediate';
+  if (minutes < rules.ARRIVAL_TIER_SOON_MIN) return 'soon';
+  return 'later';
+}
+// Short urgency WORD, not the band's numeric range — pairing "30 min –
+// 2 hr" next to the zone's own actual countdown (e.g. "~32 min") read as
+// two conflicting numbers to a first-time user. A plain word next to the
+// one real number it belongs to is unambiguous.
+function tierLabel(tier) {
+  if (tier === 'immediate') return 'Immediate';
+  if (tier === 'soon') return 'Soon';
+  return 'Later';
+}
+function tierTone(tier) {
+  if (tier === 'immediate') return 'critical';
+  if (tier === 'soon') return 'bad';
+  return 'warn';
+}
+function formatCountdown(minutes) {
+  if (minutes < 60) return '~' + Math.round(minutes) + ' min';
+  const hr = Math.floor(minutes / 60);
+  const min = Math.round(minutes % 60);
+  return '~' + hr + 'hr ' + min + 'min';
+}
+
+// Buildings/hospitals inside a time-tiered evacuation zone -- the
+// dam-release equivalent of the river/rainfall zone-stats helpers,
+// built independently since this zone is banded by arrival TIME, not
+// by a flood depth or a risk-zone polygon.
+function computeDamZoneStats(lat, lon, radiusM, geoData) {
+  const stats = { radiusM: radiusM, buildingCount: 0, hospitals: [], critical: false };
+  if (!radiusM || radiusM <= 0) return stats;
+  stats.buildingCount = countBuildingsWithin(lat, lon, radiusM, geoData);
+
+  const center = turf.point([lon, lat]);
+  const facilities = geoData.facilitiesGeoJSON;
+  if (facilities && facilities.features) {
+    for (const f of facilities.features) {
+      const amenity = f.properties && f.properties.amenity;
+      if (EVAC_HOSPITAL_AMENITIES.indexOf(amenity) === -1) continue;
+      const c = featureCentroidLonLat(f);
+      if (!c) continue;
+      if (turf.distance(center, turf.point(c), { units: 'meters' }) <= radiusM) {
+        stats.hospitals.push((f.properties && f.properties.name) || ('Unnamed ' + amenity));
+      }
+    }
+  }
+  stats.critical = stats.hospitals.length > 0;
+  return stats;
+}
+
+// ---------------------------------------------------------------------
+// 5. Release-rate tracking — a status reading, not a site-safety check.
+//    Valid anywhere in the modeled area; its only job is to carry the
+//    discharge figure that Actions 1/2/4 read.
+// ---------------------------------------------------------------------
+function resolveDamReleaseTracking(lngLat, toolDef, geoData) {
+  if (!isWithinModeledArea(lngLat.lat, lngLat.lng, geoData)) {
+    return { accepted: false, reason: 'That point falls outside the modeled area.' };
+  }
+  return { accepted: true, payload: { lng: lngLat.lng, lat: lngLat.lat } };
+}
+
+// ---------------------------------------------------------------------
+// 1. Dam-release warning point — a real countdown, computed from the
+//    dam's known distance and the current discharge rate, not a static
+//    alert icon. Anywhere reachable, like the other scenarios' warning
+//    points, snapping to a real mosque/school within range.
+// ---------------------------------------------------------------------
+function resolveDamWarningPoint(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  if (!isWithinModeledArea(lngLat.lat, lngLat.lng, geoData)) {
+    return { accepted: false, reason: 'That point falls outside the modeled area.' };
+  }
+
+  const candidate = nearestFacility(lngLat.lat, lngLat.lng, WARNING_SNAP_AMENITIES, geoData, rules.WARNING_SNAP_MAX_M);
+  const snapped = candidate.found ? candidate : null;
+  const site = snapped || { lat: lngLat.lat, lon: lngLat.lng };
+
+  const discharge = currentDischargeCusecs(geoData, rules);
+  const arrival = damArrival(site.lat, site.lon, discharge, rules);
+
+  return {
+    accepted: true,
+    payload: {
+      lng: site.lon, lat: site.lat,
+      snappedFacilityName: snapped ? facilityDescription(snapped) : null,
+      snappedFacilityAmenity: snapped ? snapped.amenity : null,
+      snapDistanceM: snapped ? snapped.distanceM : null,
+      distanceFromDamKm: arrival.distanceKm,
+      arrivalMinutes: arrival.minutes,
+      dischargeCusecs: discharge,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 2. Time-tiered evacuation zone — banded by wave-arrival time from the
+//    dam, not one flat radius. The tier is computed at the zone's own
+//    centre point.
+// ---------------------------------------------------------------------
+function resolveDamEvacZone(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  if (!isWithinModeledArea(lngLat.lat, lngLat.lng, geoData)) {
+    return { accepted: false, reason: 'That point falls outside the modeled area.' };
+  }
+
+  const discharge = currentDischargeCusecs(geoData, rules);
+  const arrival = damArrival(lngLat.lat, lngLat.lng, discharge, rules);
+  const tier = arrivalTier(arrival.minutes, rules);
+
+  return {
+    accepted: true,
+    payload: {
+      lng: lngLat.lng, lat: lngLat.lat,
+      distanceFromDamKm: arrival.distanceKm, arrivalMinutes: arrival.minutes,
+      tier: tier, dischargeCusecs: discharge,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 3. Bridge / crossing closure — triggered by an active release (real
+//    current/velocity danger), not by measured depth. Must be a real
+//    point on the mapped waterway (a footbridge/informal crossing has
+//    to actually be over the channel).
+// ---------------------------------------------------------------------
+function resolveDamCrossingClosure(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  if (!scenario.severity || scenario.severity <= 0) {
+    return {
+      accepted: false,
+      reason: 'No active release above the safe-release threshold yet — currents here are not considered dangerous. (This checks whether gates are actually open, not water depth.)',
+    };
+  }
+
+  const waterways = geoData.waterwaysGeoJSON;
+  if (!waterways || !waterways.features || waterways.features.length === 0) {
+    return { accepted: false, reason: 'Waterway data has not loaded — cannot confirm this is a real crossing.' };
+  }
+  const nearest = turf.nearestPointOnLine(waterways, turf.point([lngLat.lng, lngLat.lat]), { units: 'meters' });
+  if (nearest.properties.dist > rules.CROSSING_SNAP_MAX_M) {
+    return {
+      accepted: false,
+      reason: 'That click is ' + Math.round(nearest.properties.dist) + 'm from the nullah — click directly on a footbridge or informal crossing over the channel.',
+    };
+  }
+
+  const [clon, clat] = nearest.geometry.coordinates;
+  const discharge = currentDischargeCusecs(geoData, rules);
+  const arrival = damArrival(clat, clon, discharge, rules);
+
+  return {
+    accepted: true,
+    payload: {
+      lng: clon, lat: clat,
+      distanceFromDamKm: arrival.distanceKm, arrivalMinutes: arrival.minutes, dischargeCusecs: discharge,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------
+// 4. High-ground rally point — dry ground close enough to the nullah to
+//    reach ON FOOT before the wave gets there, not just "elevated" in
+//    the abstract. Ties directly into the same countdown as Action 1.
+// ---------------------------------------------------------------------
+function resolveDamRallyPoint(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const ground = isPointOnSafeGround(lngLat.lat, lngLat.lng, scenario, geoData, rules.RALLY_SAFE_CLEARANCE_M);
+  if (!ground.ok) return { accepted: false, reason: 'That point ' + ground.reason + '.' };
+  if (!ground.safe) {
+    return { accepted: false, reason: 'That point ' + ground.reason + ' — a rally point has to be on ground the surge cannot reach.' };
+  }
+
+  const waterways = geoData.waterwaysGeoJSON;
+  if (!waterways || !waterways.features || waterways.features.length === 0) {
+    return { accepted: false, reason: 'Waterway data has not loaded — cannot check reachability from the nullah.' };
+  }
+  const nearest = turf.nearestPointOnLine(waterways, turf.point([lngLat.lng, lngLat.lat]), { units: 'meters' });
+  const distToWaterwayM = nearest.properties.dist;
+  const walkMinutes = (distToWaterwayM / 1000 / rules.WALK_SPEED_KMH) * 60;
+
+  const [clon, clat] = nearest.geometry.coordinates;
+  const discharge = currentDischargeCusecs(geoData, rules);
+  const arrival = damArrival(clat, clon, discharge, rules);
+
+  if (walkMinutes > arrival.minutes * rules.RALLY_REACTION_FRACTION) {
+    return {
+      accepted: false,
+      reason: 'Too far from the nullah to reach on foot with real reaction time to spare: ~' + Math.round(walkMinutes) +
+        'min walk from the nearest point on the channel, but the wave arrives there in ~' + Math.round(arrival.minutes) + 'min. Pick somewhere closer to the water.',
+    };
+  }
+
+  return {
+    accepted: true,
+    payload: {
+      lng: lngLat.lng, lat: lngLat.lat,
+      walkMinutes: walkMinutes, arrivalMinutes: arrival.minutes,
+      distanceFromDamKm: arrival.distanceKm, dischargeCusecs: discharge,
+    },
+  };
+}
+
 function checkResponseReady(toolDef, geoData) {
   const scenario = geoData && geoData.scenario;
+  const causeType = scenario && scenario.cause_type;
   const rules = getResponseRules(scenario);
   if (!rules) {
     return {
       accepted: false,
-      reason: 'Response-plan validation is only implemented for River Overflow so far. This simulation is ' +
+      reason: 'Response-plan validation is only implemented for River Overflow, Rainfall, Drainage Failure and Dam Release so far. This simulation is ' +
         scenarioLabel(scenario) + ', which needs its own thresholds (different warning time and water behaviour), so placements are blocked rather than checked against the wrong rules.',
     };
   }
+
+  if (causeType === 'rainfall') {
+    if (!scenario.rainfall_band || !scenario.rainfall_band.band) {
+      return { accepted: false, reason: 'This rainfall simulation has no PMD band recorded — re-run it from the map page.' };
+    }
+    if (!geoData.drainageRiskGeoJSON || !geoData.roadLowPointsGeoJSON) {
+      return { accepted: false, reason: 'Still loading the drainage-risk layer for this simulation — try again in a moment.' };
+    }
+    return null;
+  }
+
   if (!geoData.floodGrid) {
     return { accepted: false, reason: 'Still loading this simulation\'s flood depth data — try again in a moment.' };
   }
@@ -1646,8 +3242,106 @@ function requireSafeGround(lngLat, toolDef, geoData) {
   return { ground: ground };
 }
 
+// A priority evacuation zone must already exist and be within reach —
+// river_overflow's own version of the same check the rainfall/dam-release
+// scenarios already run against their own evacuation-zone marker types.
+// Not merged into requireNearRainfallEvacZone() so that function's tested
+// rainfall path is never touched by this change.
+function requireNearRiverEvacZone(lngLat, geoData, rules) {
+  const zones = (geoData.markers || []).filter(function (m) { return m.type === 'evacuationZone'; });
+  if (zones.length === 0) {
+    return { rejection: { accepted: false, reason: 'Add a priority evacuation zone first — this action exists to serve one.' } };
+  }
+  const pt = turf.point([lngLat.lng, lngLat.lat]);
+  let nearestM = Infinity;
+  zones.forEach(function (z) {
+    const d = turf.distance(pt, turf.point([z.lon, z.lat]), { units: 'meters' });
+    if (d < nearestM) nearestM = d;
+  });
+  if (nearestM > rules.EVAC_ZONE_EXISTS_MAX_M) {
+    return {
+      rejection: {
+        accepted: false,
+        reason: 'The nearest evacuation zone is ' + Math.round(nearestM) + 'm away — too far to serve it (needs to be within ' + rules.EVAC_ZONE_EXISTS_MAX_M + 'm).',
+      },
+    };
+  }
+  return { nearestZoneM: nearestM };
+}
+
+// ---------------------------------------------------------------------
+// RESPONSE ACTION — Relief camp / medical post (MERGED)
+//
+// Combines the old "Relief camp / shelter" and "Medical / first-aid
+// post" into one pin with two independent optional capacity fields.
+// Placement rule: outside the flood polygon (no exceptions), on an open
+// road, and within walking distance of an existing evacuation zone —
+// each check reused verbatim from what was already built (requireSafeGround,
+// requireOpenRoad, the school/hospital facility lookups), just combined
+// behind one click.
+// ---------------------------------------------------------------------
+function resolveReliefMedicalPost(lngLat, toolDef, geoData) {
+  const scenario = geoData.scenario;
+  const rules = getResponseRules(scenario);
+
+  const zoneCheck = requireNearRiverEvacZone(lngLat, geoData, rules);
+  if (zoneCheck.rejection) return zoneCheck.rejection;
+
+  const safe = requireSafeGround(lngLat, toolDef, geoData);
+  if (safe.rejection) return safe.rejection;
+
+  const roadCheck = requireOpenRoad(lngLat, geoData, rules);
+  if (roadCheck.rejection) return roadCheck.rejection;
+  const road = roadCheck.road;
+
+  // Snap onto a real school/shelter if one is close AND itself safe (from
+  // the old relief-camp behaviour) — never pulls the point toward water.
+  let snapped = null;
+  const candidate = nearestFacility(lngLat.lat, lngLat.lng, SHELTER_AMENITIES, geoData, rules.SHELTER_SNAP_MAX_M);
+  if (candidate.found) {
+    const candidateGround = isPointOnSafeGround(candidate.lat, candidate.lon, scenario, geoData);
+    if (candidateGround.ok && candidateGround.safe) {
+      snapped = candidate;
+    }
+  }
+  const site = snapped || { lat: lngLat.lat, lon: lngLat.lng };
+  const ground = snapped
+    ? isPointOnSafeGround(snapped.lat, snapped.lon, scenario, geoData)
+    : safe.ground;
+
+  // Nearest real hospital, as reference info only (from the old
+  // medical-post behaviour) — never blocks the placement.
+  const hospital = nearestFacility(lngLat.lat, lngLat.lng, EVAC_HOSPITAL_AMENITIES, geoData);
+
+  return {
+    accepted: true,
+    payload: {
+      lng: site.lon,
+      lat: site.lat,
+      nearestZoneM: zoneCheck.nearestZoneM,
+      nearestFloodM: ground.nearestFloodM,
+      roadName: road.name,
+      roadHighwayType: road.highwayType,
+      roadDistanceM: road.distanceM,
+      snappedFacilityName: snapped ? facilityDescription(snapped) : null,
+      snappedFacilityAmenity: snapped ? snapped.amenity : null,
+      snapDistanceM: snapped ? snapped.distanceM : null,
+      rejectedSnapReason: (!snapped && candidate.found)
+        ? 'the nearest ' + amenityLabel(candidate.amenity) + ' is itself too close to the water'
+        : null,
+      nearestHospitalName: hospital.distanceM !== null ? facilityDescription(hospital) : null,
+      nearestHospitalM: hospital.distanceM,
+    },
+  };
+}
+
 // ---------------------------------------------------------------------
 // RESPONSE ACTION 4 — Relief camp / shelter
+//
+// SUPERSEDED by resolveReliefMedicalPost above (merged with the medical
+// post action) — no longer reachable from RESPONSE_TOOLS/RESPONSE_RESOLVERS,
+// left in place only because resolveReliefMedicalPost reuses its logic
+// inline rather than calling it.
 //
 // Must be clear of the flood, no exceptions. If a real school, community
 // centre or similar sits close by, the camp snaps onto it — using a
@@ -2029,6 +3723,815 @@ function computeWarningCoverage(lat, lon, radiusM, geoData) {
   return coverage;
 }
 
+// =====================================================================
+// RESPONSE IMPACT REPORT (River Overflow) — risk-EXPOSURE coverage, not
+// flood extent. Response actions never change the flood itself, so
+// "before" and "after" both show the exact same flood/roads/buildings;
+// what differs is how much of that fixed risk is actually covered by
+// the plan's placed pins. Deliberately reuses the same primitives every
+// response-action validator above already reads — isPointInFloodExtent
+// for "is this building at risk", geoData.buildingPoints for the real
+// Buildings layer, geoData.floodedRoadsGeoJSON for the simulation's own
+// flooded-road list — no separate calculation path.
+// =====================================================================
+
+// Fixed service radii for the two point actions that have no user-set
+// coverage radius (boat launch, relief/medical post). These describe
+// REPORTING reach only — nothing above rejects a placement based on
+// them, so they don't belong in RESPONSE_RULES.
+const RESCUE_STAGING_REACH_M = 500;   // plausible boat/foot rescue radius from a launch point
+const RELIEF_MEDICAL_REACH_M = 800;   // roughly a 10-minute walk
+
+// Every building the live flood-depth grid currently marks as wet — the
+// same per-cell check resolveEvacuationZone/resolveWarningPoint/etc. use
+// to decide "is this point in the flood", just run over every mapped
+// building instead of one click.
+function riverOverflowAtRiskBuildings(scenario, geoData) {
+  const points = geoData.buildingPoints || [];
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const b = points[i];
+    if (!b) continue;
+    const here = isPointInFloodExtent(b[1], b[0], scenario, geoData);
+    if (here.ok && here.inFlood) out.push({ lon: b[0], lat: b[1] });
+  }
+  return out;
+}
+
+// True if `pt` falls within radiusM of ANY marker in `zoneMarkers`. When
+// radiusField is given, each marker's own placed radius (evacuation
+// zone / warning coverage) is used; otherwise every marker uses the
+// same fixed reach (boat launch / relief post).
+function coveredByAnyMarker(points, zoneMarkers, radiusField, fixedRadiusM) {
+  if (points.length === 0 || zoneMarkers.length === 0) return 0;
+  let n = 0;
+  for (let i = 0; i < points.length; i++) {
+    const pt = turf.point([points[i].lon, points[i].lat]);
+    const hit = zoneMarkers.some(function (z) {
+      const r = radiusField ? (Number(z.params && z.params[radiusField]) || fixedRadiusM) : fixedRadiusM;
+      return turf.distance(pt, turf.point([z.lon, z.lat]), { units: 'meters' }) <= r;
+    });
+    if (hit) n++;
+  }
+  return n;
+}
+
+// Full coverage snapshot for one set of placed markers/closures against
+// the current simulation. Called with empty arrays for "before" (no
+// plan placed) and the real plan for "after" — same function, same
+// geometry, only the marker list changes, so before/after can never
+// silently drift onto different data.
+//
+// Returns a scenario-agnostic shape (roads/evacuation/rescue/relief/
+// warning + roadFeatures/groups) so responseImpactStatRows,
+// responseImpactMapOverlay and responseImpactVerdict below can be
+// shared verbatim by every scenario's own compute*ResponseCoverage —
+// only the marker filtering and at-risk definition differ per scenario.
+// How close a placed closure has to be to a flood-cut road segment to
+// count as closing it. Manual closures carry the segment's own
+// roadIndex; AI-added ones are built from the backend's validated
+// payload and set roadIndex: null, so index matching alone reported
+// "0 of 137 roads barricaded" for a plan that visibly contained four
+// road closures -- on the map they also never turned from red to green.
+// Matching on real geometry covers both.
+const ROAD_CLOSURE_MATCH_M = 40;
+
+function roadClosedByAny(feature, closedRoads) {
+  const idx = feature.properties ? feature.properties.roadIndex : null;
+  for (let i = 0; i < (closedRoads || []).length; i++) {
+    const r = closedRoads[i];
+    if (r.roadIndex !== null && r.roadIndex !== undefined && r.roadIndex === idx) return true;
+    if (r.lat === undefined || r.lon === undefined) continue;
+    try {
+      const d = turf.pointToLineDistance(turf.point([r.lon, r.lat]), feature, { units: 'meters' });
+      if (d <= ROAD_CLOSURE_MATCH_M) return true;
+    } catch (err) { /* degenerate segment -- fall through */ }
+  }
+  return false;
+}
+
+function computeRiverOverflowResponseCoverage(scenario, geoData, markers, closedRoads) {
+  const atRisk = riverOverflowAtRiskBuildings(scenario, geoData);
+  const totalBuildings = atRisk.length;
+  const totalPeople = estimatePeople(totalBuildings);
+
+  const floodedRoadFeatures = (geoData.floodedRoadsGeoJSON && geoData.floodedRoadsGeoJSON.features) || [];
+  const roadFeatures = floodedRoadFeatures.map(function (f) {
+    return Object.assign({}, f, {
+      properties: Object.assign({}, f.properties, { closed: roadClosedByAny(f, closedRoads) }),
+    });
+  });
+  const roadsClosed = roadFeatures.filter(function (f) { return f.properties.closed; }).length;
+  const roadsOpen = roadFeatures.length - roadsClosed;
+
+  const evacZones = (markers || []).filter(function (m) { return m.type === 'evacuationZone'; });
+  const boatLaunches = (markers || []).filter(function (m) { return m.type === 'boatLaunch'; });
+  const reliefPosts = (markers || []).filter(function (m) { return m.type === 'reliefMedicalPost'; });
+  const warningPoints = (markers || []).filter(function (m) { return m.type === 'warningPoint'; });
+
+  const evacCovered = coveredByAnyMarker(atRisk, evacZones, 'radiusM', 300);
+  const rescueCovered = coveredByAnyMarker(atRisk, boatLaunches, null, RESCUE_STAGING_REACH_M);
+  const reliefCovered = coveredByAnyMarker(atRisk, reliefPosts, null, RELIEF_MEDICAL_REACH_M);
+  const warningCovered = coveredByAnyMarker(atRisk, warningPoints, 'coverageRadiusM', 400);
+
+  function pct(n) { return totalBuildings > 0 ? Math.round((n / totalBuildings) * 100) : 0; }
+
+  return {
+    atRisk: atRisk,
+    totalBuildings: totalBuildings,
+    totalPeople: totalPeople,
+    // percent included so the report can state road closure the same
+    // way every other row states coverage -- a before/after that
+    // moves. The old row printed a raw "N open, 0 closed" pair,
+    // which reads as a flood measurement (it is not -- "closed"
+    // means YOU barricaded it) and stayed identical in both
+    // columns whenever no closure was placed.
+    roads: { total: roadFeatures.length, open: roadsOpen, closed: roadsClosed,
+             percent: roadFeatures.length > 0 ? Math.round((roadsClosed / roadFeatures.length) * 100) : 0 },
+    roadFeatures: roadFeatures,
+    evacuation: { covered: evacCovered, percent: pct(evacCovered) },
+    rescue: { covered: rescueCovered, percent: pct(rescueCovered) },
+    relief: { covered: reliefCovered, percent: pct(reliefCovered) },
+    warning: { covered: warningCovered, percent: pct(warningCovered), people: estimatePeople(warningCovered) },
+    groups: [
+      { markers: evacZones, radiusField: 'radiusM', fixedRadiusM: 300, color: '#7c3aed' },
+      { markers: warningPoints, radiusField: 'coverageRadiusM', fixedRadiusM: 400, color: '#f59e0b' },
+      { markers: boatLaunches, radiusField: null, fixedRadiusM: RESCUE_STAGING_REACH_M, color: '#0ea5e9' },
+      { markers: reliefPosts, radiusField: null, fixedRadiusM: RELIEF_MEDICAL_REACH_M, color: '#16a34a' },
+    ],
+  };
+}
+
+// Plain stat rows, in the exact order the Response Impact Report asks
+// for. Kept as { value, suffix } — bold value + plain description —
+// matching how the Prevention Impact Report renders its own rows.
+// roadsSuffix lets each scenario name its own "flagged risk segment"
+// concept (flooded roads vs. flagged low-point/underpass segments)
+// while every other row stays identically worded across scenarios.
+function responseImpactStatRows(cov, roadsSuffix) {
+  // label  -- two or three words, for the compact before/after table
+  // detail -- the real counts behind the percentage
+  // suffix -- the original full sentence, kept because saved plans in
+  //           My Plans render older rows that only carry this field
+  const roadName = roadsSuffix || 'flooded roads';
+  return [
+    { label: 'Evacuation', pct: cov.evacuation.percent,
+      value: cov.evacuation.percent + '%',
+      detail: cov.evacuation.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk buildings covered by an evacuation zone' },
+    { label: 'Roads barricaded', pct: cov.roads.percent,
+      value: cov.roads.percent + '%',
+      detail: cov.roads.closed + ' of ' + cov.roads.total + ' ' + roadName,
+      suffix: 'of ' + cov.roads.total + ' ' + roadName +
+              ' closed with a signed diversion (' + cov.roads.closed + ' of ' + cov.roads.total + ')' },
+    { label: 'Rescue staging', pct: cov.rescue.percent,
+      value: cov.rescue.percent + '%',
+      detail: cov.rescue.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk buildings within rescue-staging reach' },
+    { label: 'Relief / medical', pct: cov.relief.percent,
+      value: cov.relief.percent + '%',
+      detail: cov.relief.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk buildings within relief camp / medical reach' },
+    { label: 'Warning reach', pct: cov.warning.percent,
+      value: cov.warning.percent + '%',
+      detail: cov.warning.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk population within warning range' },
+  ];
+}
+
+// GeoJSON for the two mini-maps: at-risk road segments (colored by
+// closed/open — rendered as both a line AND a circle layer so this
+// works whether the scenario's segments are LineStrings, like river
+// overflow's flooded roads, or Points, like rainfall's low-point/
+// underpass markers; MapLibre silently skips features that don't match
+// a layer's geometry type) plus a circle polygon and a point per placed
+// coverage marker, grouped by cov.groups so this function never needs
+// to know a scenario's specific pin type names.
+function responseImpactMapOverlay(cov) {
+  function circleFeature(m, radiusM, color) {
+    const c = turf.circle([m.lon, m.lat], radiusM / 1000, { units: 'kilometers', steps: 48 });
+    c.properties = { color: color };
+    return c;
+  }
+
+  let circles = [];
+  let points = [];
+  (cov.groups || []).forEach(function (group) {
+    circles = circles.concat(group.markers.map(function (m) {
+      const r = group.radiusField ? (Number(m.params && m.params[group.radiusField]) || group.fixedRadiusM) : group.fixedRadiusM;
+      return circleFeature(m, r, group.color);
+    }));
+    points = points.concat(group.markers.map(function (m) {
+      return { type: 'Feature', properties: { color: group.color }, geometry: { type: 'Point', coordinates: [m.lon, m.lat] } };
+    }));
+  });
+
+  return {
+    roads: { type: 'FeatureCollection', features: cov.roadFeatures },
+    circles: { type: 'FeatureCollection', features: circles },
+    points: { type: 'FeatureCollection', features: points },
+  };
+}
+
+// Plain-language verdict: names whichever coverage category is worst,
+// with the real gap percentage — never a static "no improvement" line.
+function responseImpactVerdict(after) {
+  if (after.totalBuildings === 0) {
+    return { text: 'No buildings currently sit inside a mapped risk area.', tone: 'neutral' };
+  }
+  const categories = [
+    { pct: after.warning.percent, covered: 'warned', gap: 'still unwarned' },
+    { pct: after.evacuation.percent, covered: 'inside an evacuation zone', gap: 'outside any evacuation zone' },
+    { pct: after.rescue.percent, covered: 'within rescue-staging reach', gap: 'outside rescue-staging reach' },
+    { pct: after.relief.percent, covered: 'within relief camp / medical reach', gap: 'outside relief camp / medical reach' },
+  ];
+
+  const best = categories.slice().sort(function (a, b) { return b.pct - a.pct; })[0];
+  const gaps = categories.slice().sort(function (a, b) { return a.pct - b.pct; });
+  const worst = gaps[0];
+
+  if (worst.pct >= 100) {
+    return { text: 'Every at-risk building is covered by this plan across all four categories.', tone: 'good' };
+  }
+
+  // Lead with what the plan ACHIEVED, then name the biggest remaining
+  // gap. Previously this reported ONLY the single worst category, which
+  // made a genuinely strong plan read as a total failure: with
+  // evacuation at 42%, warning at 48% and rescue at 34%, the line still
+  // said "100% of at-risk buildings are outside relief camp / medical
+  // reach" purely because relief posts need dry ground near an
+  // evacuation zone and almost every candidate facility is underwater
+  // at these depths. That is a real, correct rejection -- but quoting
+  // it alone hid three categories that had moved from 0%.
+  if (best.pct <= 0) {
+    // worst.pct is a COVERAGE figure, so the uncovered share is its
+    // complement -- printing it directly said "0% are still unwarned"
+    // for a plan covering nothing at all.
+    return {
+      text: 'This plan does not yet cover any at-risk buildings — ' + (100 - worst.pct) + '% are ' + worst.gap + '.',
+      tone: 'bad',
+    };
+  }
+
+  return {
+    text: best.pct + '% of at-risk buildings are now ' + best.covered +
+      ' · biggest remaining gap: ' + (100 - worst.pct) + '% ' + worst.gap + '.',
+    tone: best.pct >= 50 ? 'good' : best.pct >= 25 ? 'warn' : 'bad',
+  };
+}
+
+// Shared header sentence for the building/population-based scenarios
+// (river overflow, rainfall) — the drainage-failure report below builds
+// its own, since its unit is area/points, not buildings.
+function atRiskSummaryLine(after, riskAreaLabel) {
+  return '📍 ' + after.totalBuildings + ' building' + (after.totalBuildings === 1 ? '' : 's') +
+    ' (≈' + after.totalPeople.toLocaleString() + ' people) currently inside ' + riskAreaLabel +
+    ' — both panels below measure coverage against this same set.';
+}
+
+// Assembles everything ResponseImpactModal needs to render, for one
+// scenario + one marker/closure set. This is the single entry point —
+// buildResponseImpactReport() in the component calls it twice (once
+// with empty markers/closedRoads for "before", once with the real plan
+// for "after") so both panels are guaranteed to read the same live data.
+function buildRiverOverflowResponseImpact(scenario, geoData, markers, closedRoads) {
+  const before = computeRiverOverflowResponseCoverage(scenario, geoData, [], []);
+  const after = computeRiverOverflowResponseCoverage(scenario, geoData, markers, closedRoads);
+  return {
+    summaryLine: atRiskSummaryLine(after, 'the flood extent'),
+    before: { statRows: responseImpactStatRows(before), mapOverlay: responseImpactMapOverlay(before) },
+    after: { statRows: responseImpactStatRows(after), mapOverlay: responseImpactMapOverlay(after) },
+    verdict: responseImpactVerdict(after),
+  };
+}
+
+// =====================================================================
+// RESPONSE IMPACT REPORT (Rainfall) — same risk-EXPOSURE idea as the
+// River Overflow report above, reusing responseImpactStatRows /
+// responseImpactMapOverlay / responseImpactVerdict unchanged. Rainfall
+// has no flood polygon or depth grid: risk lives in the terrain-derived
+// drainage-risk zones (geoData.drainageRiskGeoJSON) and the mapped
+// low-point/underpass road layer (geoData.roadLowPointsGeoJSON) — the
+// exact same layers isPointInsideAnyRiskZone/nearestLowPoint already
+// read for every rainfall action resolver above.
+// =====================================================================
+
+// Every building whose centroid falls inside ANY mapped drainage-risk
+// zone — the rainfall equivalent of "inside the flood extent".
+function rainfallAtRiskBuildings(geoData) {
+  const points = geoData.buildingPoints || [];
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const b = points[i];
+    if (!b) continue;
+    if (isPointInsideAnyRiskZone(b[1], b[0], geoData)) out.push({ lon: b[0], lat: b[1] });
+  }
+  return out;
+}
+
+function computeRainfallResponseCoverage(geoData, markers, closedRoads) {
+  const atRisk = rainfallAtRiskBuildings(geoData);
+  const totalBuildings = atRisk.length;
+  const totalPeople = estimatePeople(totalBuildings);
+
+  // Rainfall closures are identified by road graph node ids (u/v), not
+  // by an index into a simulation-specific flooded-road list — see
+  // resolveRainRoadClosure / submitResponseAction's rainRoadClosure
+  // branch, which records roadU/roadV but no floodedRoadIndex.
+  const lowPointFeatures = (geoData.roadLowPointsGeoJSON && geoData.roadLowPointsGeoJSON.features) || [];
+  const closedUV = {};
+  (closedRoads || []).forEach(function (r) {
+    if (r.roadU !== undefined && r.roadU !== null && r.roadV !== undefined && r.roadV !== null) {
+      closedUV[r.roadU + '|' + r.roadV] = true;
+    }
+  });
+  const roadFeatures = lowPointFeatures.map(function (f) {
+    const key = f.properties.u + '|' + f.properties.v;
+    return Object.assign({}, f, { properties: Object.assign({}, f.properties, { closed: !!closedUV[key] }) });
+  });
+  const roadsClosed = roadFeatures.filter(function (f) { return f.properties.closed; }).length;
+  const roadsOpen = roadFeatures.length - roadsClosed;
+
+  const evacZones = (markers || []).filter(function (m) { return m.type === 'rainEvacZone'; });
+  const rescuePoints = (markers || []).filter(function (m) { return m.type === 'rainWaterRescue'; });
+  const medicalPosts = (markers || []).filter(function (m) { return m.type === 'rainMedicalPost'; });
+  const reliefCamps = (markers || []).filter(function (m) { return m.type === 'rainReliefCamp'; });
+  const warningPoints = (markers || []).filter(function (m) { return m.type === 'rainWarning'; });
+
+  const evacCovered = coveredByAnyMarker(atRisk, evacZones, 'radiusM', 300);
+  const rescueCovered = coveredByAnyMarker(atRisk, rescuePoints, null, RESCUE_STAGING_REACH_M);
+  // Medical/shelter reach is a union: a building only needs to be near
+  // EITHER a medical post OR a relief camp to count as covered — the two
+  // pins stayed separate here (unlike river overflow's merged pin), but
+  // report as the one "medical/shelter reach" category Phase 1 uses.
+  const reliefCovered = coveredByAnyMarker(atRisk, medicalPosts.concat(reliefCamps), null, RELIEF_MEDICAL_REACH_M);
+  const warningCovered = coveredByAnyMarker(atRisk, warningPoints, 'coverageRadiusM', 400);
+
+  function pct(n) { return totalBuildings > 0 ? Math.round((n / totalBuildings) * 100) : 0; }
+
+  return {
+    atRisk: atRisk,
+    totalBuildings: totalBuildings,
+    totalPeople: totalPeople,
+    // percent included so the report can state road closure the same
+    // way every other row states coverage -- a before/after that
+    // moves. The old row printed a raw "N open, 0 closed" pair,
+    // which reads as a flood measurement (it is not -- "closed"
+    // means YOU barricaded it) and stayed identical in both
+    // columns whenever no closure was placed.
+    roads: { total: roadFeatures.length, open: roadsOpen, closed: roadsClosed,
+             percent: roadFeatures.length > 0 ? Math.round((roadsClosed / roadFeatures.length) * 100) : 0 },
+    roadFeatures: roadFeatures,
+    evacuation: { covered: evacCovered, percent: pct(evacCovered) },
+    rescue: { covered: rescueCovered, percent: pct(rescueCovered) },
+    relief: { covered: reliefCovered, percent: pct(reliefCovered) },
+    warning: { covered: warningCovered, percent: pct(warningCovered), people: estimatePeople(warningCovered) },
+    groups: [
+      { markers: evacZones, radiusField: 'radiusM', fixedRadiusM: 300, color: '#7c3aed' },
+      { markers: warningPoints, radiusField: 'coverageRadiusM', fixedRadiusM: 400, color: '#f59e0b' },
+      { markers: rescuePoints, radiusField: null, fixedRadiusM: RESCUE_STAGING_REACH_M, color: '#0ea5e9' },
+      { markers: medicalPosts, radiusField: null, fixedRadiusM: RELIEF_MEDICAL_REACH_M, color: '#e11d48' },
+      { markers: reliefCamps, radiusField: null, fixedRadiusM: RELIEF_MEDICAL_REACH_M, color: '#16a34a' },
+    ],
+  };
+}
+
+function buildRainfallResponseImpact(geoData, markers, closedRoads) {
+  const before = computeRainfallResponseCoverage(geoData, [], []);
+  const after = computeRainfallResponseCoverage(geoData, markers, closedRoads);
+  const roadsSuffix = 'flagged low-point/underpass road segments';
+  return {
+    summaryLine: atRiskSummaryLine(after, 'a mapped drainage-risk zone'),
+    before: { statRows: responseImpactStatRows(before, roadsSuffix), mapOverlay: responseImpactMapOverlay(before) },
+    after: { statRows: responseImpactStatRows(after, roadsSuffix), mapOverlay: responseImpactMapOverlay(after) },
+    verdict: responseImpactVerdict(after),
+  };
+}
+
+// =====================================================================
+// RESPONSE IMPACT REPORT (Drainage Failure) — this scenario's actions
+// are INFRASTRUCTURE FIXES (clear a culvert, deploy a pump, route a
+// bypass, flag a contaminated overflow point), not evacuation, so the
+// metrics change in kind from the two reports above: coverage is
+// measured as % of drainage-risk AREA addressed and a count of flagged
+// overflow POINTS warned, not a building/population percentage. Still
+// reuses responseImpactMapOverlay/ResponseImpactModal unchanged, and
+// reads the exact same drainageRiskGeoJSON / roadJunctions / live
+// flood-depth-grid data every resolveDrainXxx validator above already
+// reads — no separate calculation path.
+// =====================================================================
+
+// A blockage-clearance crew, a pump, or a bypass path each fix ONE
+// localized point of failure, not a neighbourhood-scale service area —
+// a much tighter reach than the evacuation-oriented radii used above.
+// Also used as the "does the vector-control point reach this zone"
+// radius, since both questions are "is an intervention close enough to
+// this zone to plausibly be treating it".
+const DRAIN_INTERVENTION_REACH_M = 150;
+
+// The drainage-risk layer carries no time-series/duration field per
+// zone, so "persisted longest" uses this codebase's own severity
+// ranking (RISK_CLASS_ORDER) — the same proxy resolveRainWaterRescue
+// already uses to rank zones — as the closest available signal: deeper,
+// more severe pooling drains slower and is the best stand-in for
+// "stays standing longest" without inventing data that doesn't exist.
+function longestPersistingZones(geoData) {
+  const fc = geoData && geoData.drainageRiskGeoJSON;
+  if (!fc || !fc.features || fc.features.length === 0) return [];
+  let maxClass = null;
+  fc.features.forEach(function (f) {
+    const cls = f.properties && f.properties.risk_class;
+    if (cls && (!maxClass || RISK_CLASS_ORDER[cls] > RISK_CLASS_ORDER[maxClass])) maxClass = cls;
+  });
+  if (!maxClass) return [];
+  return fc.features.filter(function (f) { return f.properties && f.properties.risk_class === maxClass; });
+}
+
+function computeDrainageFailureResponseCoverage(scenario, geoData, markers) {
+  const rules = getResponseRules(scenario);
+  const zones = (geoData.drainageRiskGeoJSON && geoData.drainageRiskGeoJSON.features) || [];
+
+  const clearance = (markers || []).filter(function (m) { return m.type === 'drainBlockageClearance'; });
+  const pumps = (markers || []).filter(function (m) { return m.type === 'drainPumpDeployment'; });
+  const bypasses = (markers || []).filter(function (m) { return m.type === 'drainBypass'; });
+  const overflowMarkers = (markers || []).filter(function (m) { return m.type === 'drainSewerOverflow'; });
+  const vectorPoints = (markers || []).filter(function (m) { return m.type === 'drainVectorControl'; });
+  const interventions = clearance.concat(pumps, bypasses);
+
+  // Each zone polygon becomes "addressed" if ANY clearance/pump/bypass
+  // marker sits within reach of it — the `closed` flag doubles as the
+  // fill/line/point "handled" flag responseImpactMapOverlay already
+  // knows how to draw.
+  let totalAreaM2 = 0;
+  let addressedAreaM2 = 0;
+  const zoneFeatures = zones.map(function (z) {
+    const areaM2 = Number(z.properties && z.properties.area_m2) || 0;
+    totalAreaM2 += areaM2;
+    const addressed = interventions.some(function (m) {
+      return distanceToFeatureM(turf.point([m.lon, m.lat]), z) <= DRAIN_INTERVENTION_REACH_M;
+    });
+    if (addressed) addressedAreaM2 += areaM2;
+    return Object.assign({}, z, { properties: Object.assign({}, z.properties, { closed: addressed }) });
+  });
+  const areaAddressedPct = totalAreaM2 > 0 ? Math.round((addressedAreaM2 / totalAreaM2) * 100) : 0;
+
+  // "Flagged" overflow points are real road junctions the live flood
+  // grid currently shows wet — the same precondition
+  // resolveDrainSewerOverflow itself enforces before a marker can be
+  // placed there, so this walks the identical junction set instead of a
+  // separately-invented list.
+  const junctions = roadJunctions(geoData).filter(function (j) { return j.degree >= rules.JUNCTION_MIN_DEGREE; });
+  const flaggedOverflowPoints = junctions.filter(function (j) {
+    const flood = isPointInFloodExtent(j.lat, j.lon, scenario, geoData);
+    return flood.ok && flood.inFlood;
+  });
+  const overflowPointFeatures = flaggedOverflowPoints.map(function (j) {
+    const warned = overflowMarkers.some(function (m) {
+      return turf.distance(turf.point([m.lon, m.lat]), turf.point([j.lon, j.lat]), { units: 'meters' }) <= rules.JUNCTION_SNAP_MAX_M;
+    });
+    return { type: 'Feature', properties: { closed: warned }, geometry: { type: 'Point', coordinates: [j.lon, j.lat] } };
+  });
+  const overflowWarned = overflowPointFeatures.filter(function (f) { return f.properties.closed; }).length;
+  const overflowUnwarned = overflowPointFeatures.length - overflowWarned;
+  const overflowWarnedPct = overflowPointFeatures.length > 0 ? Math.round((overflowWarned / overflowPointFeatures.length) * 100) : 0;
+
+  // null = no vector-control point placed yet (before, or an after with
+  // none); boolean once at least one exists.
+  const worstZones = longestPersistingZones(geoData);
+  let vectorCoversWorst = null;
+  if (vectorPoints.length > 0 && worstZones.length > 0) {
+    vectorCoversWorst = worstZones.some(function (z) {
+      return vectorPoints.some(function (m) {
+        return distanceToFeatureM(turf.point([m.lon, m.lat]), z) <= DRAIN_INTERVENTION_REACH_M;
+      });
+    });
+  }
+
+  return {
+    totalAreaM2: totalAreaM2,
+    areaAddressedM2: addressedAreaM2,
+    areaAddressedPct: areaAddressedPct,
+    overflow: { total: overflowPointFeatures.length, warned: overflowWarned, unwarned: overflowUnwarned, percent: overflowWarnedPct },
+    vectorPointCount: vectorPoints.length,
+    worstZoneCount: worstZones.length,
+    vectorCoversWorst: vectorCoversWorst,
+    roadFeatures: zoneFeatures.concat(overflowPointFeatures),
+    groups: [
+      { markers: interventions, radiusField: null, fixedRadiusM: DRAIN_INTERVENTION_REACH_M, color: '#0ea5e9' },
+      { markers: vectorPoints, radiusField: null, fixedRadiusM: DRAIN_INTERVENTION_REACH_M, color: '#4d7c0f' },
+      { markers: overflowMarkers, radiusField: null, fixedRadiusM: rules.JUNCTION_SNAP_MAX_M, color: '#7c2d12' },
+    ],
+  };
+}
+
+function drainageFailureImpactStatRows(cov) {
+  // Same {label, pct, value, detail} shape as the other scenarios.
+  const rows = [
+    {
+      label: 'Drainage-risk area treated', pct: cov.areaAddressedPct,
+      value: cov.areaAddressedPct + '%',
+      detail: (100 - cov.areaAddressedPct) + '% of the mapped risk area still untreated',
+      suffix: 'of the mapped drainage-risk area',
+    },
+    {
+      label: 'Overflow points flagged', pct: cov.overflow.percent,
+      value: cov.overflow.percent + '%',
+      detail: cov.overflow.warned + ' of ' + cov.overflow.total + ' flagged sewer / manhole points',
+      suffix: 'flagged sewer/manhole overflow points',
+    },
+  ];
+  if (cov.vectorPointCount === 0) {
+    rows.push({ label: 'Vector control', value: 'not placed',
+                detail: 'no standing-water / vector-control point in this plan',
+                suffix: 'standing-water / vector-control point' });
+  } else if (cov.worstZoneCount === 0) {
+    rows.push({ label: 'Vector control', value: 'n/a',
+                detail: 'no drainage-risk zones mapped to rank by persistence',
+                suffix: 'no drainage-risk zones mapped to rank by persistence' });
+  } else {
+    rows.push({
+      label: 'Vector control on worst zones',
+      value: cov.vectorCoversWorst ? '✅ yes' : '❌ no',
+      detail: 'the ' + cov.worstZoneCount + ' zone' + (cov.worstZoneCount > 1 ? 's' : '') +
+        ' that have persisted longest',
+      suffix: 'the vector-control point covers the ' + cov.worstZoneCount +
+        ' zone' + (cov.worstZoneCount > 1 ? 's' : '') + ' that have persisted longest',
+    });
+  }
+  return rows;
+}
+
+function drainageFailureImpactVerdict(after) {
+  const gaps = [];
+  if (after.totalAreaM2 > 0) gaps.push({ pct: 100 - after.areaAddressedPct, text: 'of the mapped drainage-risk area is still untreated' });
+  if (after.overflow.total > 0) gaps.push({ pct: 100 - after.overflow.percent, text: 'of flagged overflow points are still unwarned' });
+
+  if (gaps.length === 0) {
+    return { text: 'No drainage-risk zones or flagged overflow points are mapped for this simulation.', tone: 'neutral' };
+  }
+  gaps.sort(function (a, b) { return b.pct - a.pct; });
+  const worst = gaps[0];
+  if (worst.pct <= 0) {
+    return { text: 'Every drainage-risk zone is addressed and every flagged overflow point is warned.', tone: 'good' };
+  }
+  return { text: worst.pct + '% ' + worst.text + '.', tone: worst.pct >= 50 ? 'bad' : 'warn' };
+}
+
+function drainageFailureSummaryLine(after) {
+  const areaText = after.totalAreaM2 >= 10000
+    ? (after.totalAreaM2 / 1e6).toFixed(2) + ' km²'
+    : Math.round(after.totalAreaM2).toLocaleString() + ' m²';
+  return '📍 ' + areaText + ' of mapped drainage-risk area, ' + after.overflow.total +
+    ' flagged sewer/manhole overflow point' + (after.overflow.total === 1 ? '' : 's') +
+    ' — both panels below measure how much of that is actually treated.';
+}
+
+function buildDrainageFailureResponseImpact(scenario, geoData, markers) {
+  const before = computeDrainageFailureResponseCoverage(scenario, geoData, []);
+  const after = computeDrainageFailureResponseCoverage(scenario, geoData, markers);
+  return {
+    summaryLine: drainageFailureSummaryLine(after),
+    before: { statRows: drainageFailureImpactStatRows(before), mapOverlay: responseImpactMapOverlay(before) },
+    after: { statRows: drainageFailureImpactStatRows(after), mapOverlay: responseImpactMapOverlay(after) },
+    verdict: drainageFailureImpactVerdict(after),
+  };
+}
+
+// =====================================================================
+// RESPONSE IMPACT REPORT (Dam Release) — reuses ResponseImpactModal a
+// fourth time. Unlike the previous three, this scenario has no flood
+// grid or risk-zone polygon defining "at risk": the hazard is a wave
+// travelling down Korang Nullah, so every point's risk is a computed
+// ARRIVAL TIME from the dam (damArrival — the same function every
+// resolveDamXxx validator above already calls). "At risk" is therefore
+// every building inside the modeled area at all (isWithinModeledArea —
+// the wave eventually reaches everywhere the terrain data covers, just
+// at different times), and coverage for the rally-point stat is judged
+// against each building's OWN arrival time, not a fixed radius.
+// =====================================================================
+
+function damAtRiskBuildings(geoData) {
+  const points = geoData.buildingPoints || [];
+  const out = [];
+  for (let i = 0; i < points.length; i++) {
+    const b = points[i];
+    if (!b) continue;
+    if (isWithinModeledArea(b[1], b[0], geoData)) out.push({ lon: b[0], lat: b[1] });
+  }
+  return out;
+}
+
+// A building is "covered" by a rally point only if it could actually
+// walk there before the wave arrives — the exact reachability test
+// resolveDamRallyPoint itself runs (walkMinutes <= arrival * reaction
+// fraction), just measured from each at-risk building instead of from
+// the waterway.
+function coveredByReachableRallyPoint(atRisk, rallyPoints, discharge, rules) {
+  if (atRisk.length === 0 || rallyPoints.length === 0) return 0;
+  let n = 0;
+  atRisk.forEach(function (b) {
+    const arrival = damArrival(b.lat, b.lon, discharge, rules);
+    const windowMin = arrival.minutes * rules.RALLY_REACTION_FRACTION;
+    const reachable = rallyPoints.some(function (r) {
+      const distKm = turf.distance(turf.point([b.lon, b.lat]), turf.point([r.lon, r.lat]), { units: 'kilometers' });
+      const walkMinutes = (distKm / rules.WALK_SPEED_KMH) * 60;
+      return walkMinutes <= windowMin;
+    });
+    if (reachable) n++;
+  });
+  return n;
+}
+
+// Real bridges/crossings have no enumerated list in this data (unlike
+// river overflow's flooded-road list or rainfall's low-point layer) —
+// resolveDamCrossingClosure itself just snaps any click to the nearest
+// waterway point within CROSSING_SNAP_MAX_M. This walks one sample
+// point per digitised waterway piece (215 of them, not every vertex —
+// see the perf note below) and keeps the ones that actually run near a
+// real road, then merges candidates sitting close together so one
+// physical bridge digitised as several short waterway pieces isn't
+// double-counted.
+//
+// nearestRoad() itself is NOT used here: it does one full scan of the
+// entire ~11,500-feature road collection per call, which measured at
+// ~19s for 215 calls — fine for the single click it's built for, much
+// too slow run in bulk. nearestRoadBulk() below reuses the same
+// distance/threshold logic but pre-filters to a tight bbox around each
+// query point first (cached per-feature bboxes), which is what actually
+// makes 215 calls fast.
+let _roadBboxCache = null;
+let _roadBboxCacheSource = null;
+function roadBboxIndex(geoData) {
+  const roads = geoData && geoData.roadsGeoJSON;
+  if (!roads || !roads.features) return null;
+  if (_roadBboxCacheSource === roads) return _roadBboxCache;
+  _roadBboxCache = { roads: roads, boxes: roads.features.map(function (f) { return turf.bbox(f); }) };
+  _roadBboxCacheSource = roads;
+  return _roadBboxCache;
+}
+function nearestRoadBulk(lat, lon, maxDistanceM, geoData) {
+  const idx = roadBboxIndex(geoData);
+  if (!idx) return { found: false, dataMissing: true };
+  // 111,320 m/degree latitude, with generous 1.5x headroom to cover
+  // longitude's smaller metres-per-degree at this latitude — this is
+  // only a prefilter margin, so over-including candidates is harmless.
+  const padDeg = (maxDistanceM / 111320) * 1.5;
+  const w = lon - padDeg, e = lon + padDeg, s = lat - padDeg, n = lat + padDeg;
+  const candidates = [];
+  for (let i = 0; i < idx.roads.features.length; i++) {
+    const b = idx.boxes[i];
+    if (b[0] <= e && b[2] >= w && b[1] <= n && b[3] >= s) candidates.push(idx.roads.features[i]);
+  }
+  if (candidates.length === 0) return { found: false, dataMissing: false, distanceM: null };
+  const snapped = turf.nearestPointOnLine({ type: 'FeatureCollection', features: candidates }, turf.point([lon, lat]), { units: 'meters' });
+  return { found: snapped.properties.dist <= maxDistanceM, dataMissing: false, distanceM: snapped.properties.dist };
+}
+
+function damCrossingCandidates(geoData, rules) {
+  const waterways = geoData.waterwaysGeoJSON;
+  if (!waterways || !waterways.features) return [];
+
+  const raw = [];
+  waterways.features.forEach(function (wf) {
+    if (!wf.geometry || wf.geometry.type !== 'LineString' || wf.geometry.coordinates.length === 0) return;
+    const coords = wf.geometry.coordinates;
+    const mid = coords[Math.floor(coords.length / 2)];
+    const road = nearestRoadBulk(mid[1], mid[0], rules.CROSSING_SNAP_MAX_M, geoData);
+    if (road.found) raw.push({ lat: mid[1], lon: mid[0] });
+  });
+
+  // Greedy merge: a candidate within reach of an already-kept cluster is
+  // treated as the same physical bridge, not a second one. A wider
+  // radius than SAME_TYPE_OVERLAP_M on purpose — that constant is sized
+  // for telling two DIFFERENT placed actions apart, not for collapsing
+  // several digitised pieces of the same crossing.
+  const CLUSTER_RADIUS_M = rules.SAME_TYPE_OVERLAP_M * 3;
+  const clusters = [];
+  raw.forEach(function (c) {
+    const already = clusters.some(function (cl) {
+      return turf.distance(turf.point([c.lon, c.lat]), turf.point([cl.lon, cl.lat]), { units: 'meters' }) <= CLUSTER_RADIUS_M;
+    });
+    if (!already) clusters.push(c);
+  });
+  return clusters;
+}
+
+function computeDamReleaseResponseCoverage(scenario, geoData, markers, crossingCandidates, closedRoads) {
+  const rules = getResponseRules(scenario);
+  const discharge = currentDischargeCusecs(geoData, rules);
+
+  const atRisk = damAtRiskBuildings(geoData);
+  const totalBuildings = atRisk.length;
+  const totalPeople = estimatePeople(totalBuildings);
+
+  const evacZones = (markers || []).filter(function (m) { return m.type === 'damEvacZone'; });
+  const rallyPoints = (markers || []).filter(function (m) { return m.type === 'damRallyPoint'; });
+  // damCrossingClosure is in ROAD_CLOSURE_ACTION_TYPES, so BOTH a manual
+  // placement and an AI proposal store it in closedRoads -- never in
+  // markers. Looking only at markers meant this scenario's "Crossings
+  // closed" row read 0 no matter how many crossings the plan actually
+  // closed, by hand or from the AI.
+  const crossingClosures = (markers || [])
+    .filter(function (m) { return m.type === 'damCrossingClosure'; })
+    .concat((closedRoads || []).filter(function (r) {
+      return (r.actionType || 'closeRoad') === 'damCrossingClosure';
+    }));
+
+  function pct(n) { return totalBuildings > 0 ? Math.round((n / totalBuildings) * 100) : 0; }
+
+  const evacCovered = coveredByAnyMarker(atRisk, evacZones, 'radiusM', 300);
+  const rallyCovered = coveredByReachableRallyPoint(atRisk, rallyPoints, discharge, rules);
+
+  const crossingFeatures = (crossingCandidates || []).map(function (c) {
+    const closed = crossingClosures.some(function (m) {
+      return turf.distance(turf.point([m.lon, m.lat]), turf.point([c.lon, c.lat]), { units: 'meters' }) <= rules.SAME_TYPE_OVERLAP_M * 3;
+    });
+    return { type: 'Feature', properties: { closed: closed }, geometry: { type: 'Point', coordinates: [c.lon, c.lat] } };
+  });
+  const crossingsClosed = crossingFeatures.filter(function (f) { return f.properties.closed; }).length;
+  const crossingsOpen = crossingFeatures.length - crossingsClosed;
+
+  // Rally points get a per-marker CATCHMENT radius (how far someone can
+  // walk from it in the reaction-fraction of ITS OWN wave-arrival time)
+  // instead of one fixed radius — stashed onto a synthetic params field
+  // so responseImpactMapOverlay's existing radiusField lookup can draw
+  // it without needing to know dam release's time-based math at all.
+  const rallyPointsForMap = rallyPoints.map(function (m) {
+    const arrival = damArrival(m.lat, m.lon, discharge, rules);
+    const catchmentM = (arrival.minutes * rules.RALLY_REACTION_FRACTION / 60) * rules.WALK_SPEED_KMH * 1000;
+    return Object.assign({}, m, { params: Object.assign({}, m.params, { _catchmentRadiusM: catchmentM }) });
+  });
+
+  return {
+    totalBuildings: totalBuildings,
+    totalPeople: totalPeople,
+    evacuation: { covered: evacCovered, percent: pct(evacCovered) },
+    rally: { covered: rallyCovered, percent: pct(rallyCovered) },
+    crossings: { total: crossingFeatures.length, open: crossingsOpen, closed: crossingsClosed },
+    roadFeatures: crossingFeatures,
+    groups: [
+      { markers: evacZones, radiusField: 'radiusM', fixedRadiusM: 300, color: '#7c3aed' },
+      { markers: rallyPointsForMap, radiusField: '_catchmentRadiusM', fixedRadiusM: 500, color: '#f59e0b' },
+    ],
+  };
+}
+
+function damReleaseImpactStatRows(cov) {
+  // Same {label, pct, value, detail} shape the other scenarios use, so
+  // the impact report renders one consistent before/after table instead
+  // of a sentence fragment per row and a raw "86 open, 0 closed" pair
+  // that cannot show a delta. suffix is kept for saved plans.
+  const crossPct = cov.crossings.total > 0
+    ? Math.round((cov.crossings.closed / cov.crossings.total) * 100) : 0;
+  return [
+    { label: 'Evacuation', pct: cov.evacuation.percent,
+      value: cov.evacuation.percent + '%',
+      detail: cov.evacuation.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk population covered by a time-tiered evacuation zone' },
+    { label: 'Crossings closed', pct: crossPct,
+      value: crossPct + '%',
+      detail: cov.crossings.closed + ' of ' + cov.crossings.total + ' bridges / crossings',
+      suffix: 'bridges/crossings within the affected reach' },
+    { label: 'Rally-point reach', pct: cov.rally.percent,
+      value: cov.rally.percent + '%',
+      detail: cov.rally.covered + ' of ' + cov.totalBuildings + ' at-risk buildings',
+      suffix: 'of at-risk residents within reach of a high-ground rally point before the wave arrives' },
+  ];
+}
+
+function damReleaseImpactVerdict(after) {
+  if (after.totalBuildings === 0) {
+    return { text: 'No buildings currently sit inside the modeled wave-arrival zone.', tone: 'neutral' };
+  }
+  const crossingsClosedPct = after.crossings.total > 0 ? Math.round((after.crossings.closed / after.crossings.total) * 100) : 100;
+  const gaps = [
+    { pct: 100 - after.evacuation.percent, text: (100 - after.evacuation.percent) + '% of at-risk buildings are outside any time-tiered evacuation zone.' },
+    { pct: 100 - after.rally.percent, text: (100 - after.rally.percent) + '% of at-risk residents can\'t reach a high-ground rally point before the wave arrives.' },
+  ];
+  if (after.crossings.total > 0) {
+    gaps.push({ pct: 100 - crossingsClosedPct, text: (100 - crossingsClosedPct) + '% of bridges/crossings in the affected reach are still open.' });
+  }
+  gaps.sort(function (a, b) { return b.pct - a.pct; });
+  const worst = gaps[0];
+  if (worst.pct <= 0) {
+    return { text: 'Every at-risk building is covered by this plan across every tracked category.', tone: 'good' };
+  }
+  return { text: worst.text, tone: worst.pct >= 50 ? 'bad' : 'warn' };
+}
+
+function buildDamReleaseResponseImpact(scenario, geoData, markers, closedRoads) {
+  const rules = getResponseRules(scenario);
+  const crossingCandidates = damCrossingCandidates(geoData, rules);
+  const before = computeDamReleaseResponseCoverage(scenario, geoData, [], crossingCandidates, []);
+  const after = computeDamReleaseResponseCoverage(scenario, geoData, markers, crossingCandidates, closedRoads);
+  return {
+    summaryLine: atRiskSummaryLine(after, 'the modeled wave-arrival zone'),
+    before: { statRows: damReleaseImpactStatRows(before), mapOverlay: responseImpactMapOverlay(before) },
+    after: { statRows: damReleaseImpactStatRows(after), mapOverlay: responseImpactMapOverlay(after) },
+    verdict: damReleaseImpactVerdict(after),
+  };
+}
+
 // ---------------------------------------------------------------------
 // Generic helpers for the config-driven prevention action flow.
 // ---------------------------------------------------------------------
@@ -2038,7 +4541,7 @@ function nextUid() { return _nextUid++; }
 
 function buildDefaultForms() {
   const defaults = {};
-  PREVENTION_TOOLS.concat(RESPONSE_TOOLS).concat(CUSTOM_ACTIONS).forEach(function (tool) {
+  PREVENTION_TOOLS.concat(RESPONSE_TOOLS).concat(RAINFALL_RESPONSE_TOOLS).concat(DRAINAGE_FAILURE_RESPONSE_TOOLS).concat(DAM_RELEASE_RESPONSE_TOOLS).concat(CUSTOM_ACTIONS).forEach(function (tool) {
     if (!tool.formFields) return;
     const form = {};
     tool.formFields.forEach(function (f) { if (f.default !== undefined) form[f.key] = f.default; });
@@ -2075,13 +4578,24 @@ function resolvePlacement(lngLat, toolDef, geoData) {
     floodedRoad: resolveCloseFloodedRoad,
     boatLaunch: resolveBoatLaunch,
     evacuationZone: resolveEvacuationZone,
-    reliefCamp: resolveReliefCamp,
-    medicalPost: resolveMedicalPost,
-    supplyPoint: resolveSupplyPoint,
-    dewatering: resolveDewatering,
-    helipad: resolveHelipad,
-    diversion: resolveDiversion,
+    reliefMedicalPost: resolveReliefMedicalPost,
     warningPoint: resolveWarningPoint,
+    rainWarning: resolveRainWarning,
+    rainEvacZone: resolveRainEvacZone,
+    rainRoadClosure: resolveRainRoadClosure,
+    rainWaterRescue: resolveRainWaterRescue,
+    rainMedicalPost: resolveRainMedicalPost,
+    rainReliefCamp: resolveRainReliefCamp,
+    drainBlockageClearance: resolveDrainBlockageClearance,
+    drainPumpDeployment: resolveDrainPumpDeployment,
+    drainSewerOverflow: resolveDrainSewerOverflow,
+    drainVectorControl: resolveDrainVectorControl,
+    drainBypass: resolveDrainBypass,
+    damReleaseTracking: resolveDamReleaseTracking,
+    damWarningPoint: resolveDamWarningPoint,
+    damEvacZone: resolveDamEvacZone,
+    damCrossingClosure: resolveDamCrossingClosure,
+    damRallyPoint: resolveDamRallyPoint,
   };
   const responseResolver = RESPONSE_RESOLVERS[toolDef.targetType];
   if (responseResolver) {
@@ -2171,6 +4685,7 @@ function buildMarker(toolDef, payload, params, planType) {
   if (payload.targetSegmentName) marker.targetSegmentName = payload.targetSegmentName;
   if (payload.targetWaterwayId) marker.targetWaterwayId = payload.targetWaterwayId;
   if (payload.clickedBuilding) marker.clickedBuilding = payload.clickedBuilding;
+  if (payload.bypassLine) marker.bypassLine = payload.bypassLine;
   // Measured facts from a response placement (depth, road access, zone
   // contents). Kept on the marker so the plan list shows what was
   // actually checked, not just what was clicked.
@@ -2203,11 +4718,11 @@ function formatParams(toolDef, params) {
 
 const ACTION_SYNONYMS = {
   // Existing prevention tools
-  desilt: ['desilt', 'mud', 'sediment', 'silt', 'dredge', 'dig', 'excavate'],
+  desilt: ['desilt', 'mud', 'sediment', 'silt', 'dredge', 'dig', 'excavate', 'clean waterway', 'waterway bed'],
   clearDrains: ['drain', 'blocked', 'clear', 'unclog', 'choke', 'debris', 'clean drain'],
-  embankment: ['embankment', 'levee', 'raise bank', 'bund', 'barrier along'],
+  embankment: ['embankment', 'levee', 'raise bank', 'protective bank', 'bund', 'barrier along'],
   widenChannel: ['widen', 'broaden', 'expand channel', 'narrow', 'channel width'],
-  removeEncroachment: ['encroachment', 'illegal', 'demolish', 'structure blocking', 'remove building'],
+  removeEncroachment: ['encroachment', 'illegal', 'demolish', 'structure blocking', 'blocking structure', 'remove building'],
   retentionPond: ['pond', 'reservoir', 'storage', 'detention', 'retention', 'hold water'],
   warningGauge: ['warning', 'alert', 'siren', 'monitor', 'loudspeaker', 'warn', 'announce'],
   greenBuffer: ['green', 'tree', 'plant', 'vegetation', 'buffer', 'mangrove', 'plantation'],
@@ -2310,7 +4825,7 @@ var CUSTOM_ACTION_TOOL = {
 var CUSTOM_ACTIONS = [
   {
     key: 'raiseRoad',
-    label: 'Raise road',
+    label: 'Raise Road Level',
     causeTypes: ['rainfall', 'drainage_failure', 'dam_release'],
     emoji: '🛣️',
     color: '#d97706',
@@ -2590,6 +5105,8 @@ export default function PlanWorkspace() {
   const waterBodiesDataRef = useRef(null);
   const facilitiesDataRef = useRef(null);
   const greeneryDataRef = useRef(null);
+  const drainageRiskDataRef = useRef(null);
+  const roadLowPointsDataRef = useRef(null);
   // Pre-computed [lon, lat] per building, so counting buildings inside an
   // evacuation zone stays cheap while the radius is being typed.
   const buildingPointsRef = useRef(null);
@@ -2618,6 +5135,7 @@ export default function PlanWorkspace() {
   const [pendingCustomAction, setPendingCustomAction] = useState(null);
   const [undoStack, setUndoStack] = useState([]);
   const [floodGridStatus, setFloodGridStatus] = useState('loading');
+  const [rainfallLayersStatus, setRainfallLayersStatus] = useState('loading');
   const [toolNotice, setToolNotice] = useState(null);
   const [uncheckedHospitals, setUncheckedHospitals] = useState([]);
   // Route geometry is held in state (not written straight to the map) so a
@@ -2637,6 +5155,36 @@ export default function PlanWorkspace() {
   const [breakdownResult, setBreakdownResult] = useState(null);
   const [breakdownLoading, setBreakdownLoading] = useState(false);
   const [showBreakdown, setShowBreakdown] = useState(false);
+  const [responseImpactResult, setResponseImpactResult] = useState(null);
+  // AI Prevention Proposer (Backend /ai/prevention/suggest) -- result
+  // holds the real { hazard_summary, proposals, trace, simulation_stats }
+  // response, never a client-side fabrication. addedProposalKeys tracks
+  // which proposals the user has already clicked "Add to plan" for, so
+  // that button can't be double-clicked into adding the same action twice.
+  const [aiSuggestLoading, setAiSuggestLoading] = useState(false);
+  const [aiSuggestResult, setAiSuggestResult] = useState(null);
+  const [aiSuggestError, setAiSuggestError] = useState(null);
+  const [addedProposalKeys, setAddedProposalKeys] = useState({});
+  // Real combined before/after for the WHOLE AI-proposed plan, from a
+  // real /prevention/simulate call against all its proposals together --
+  // not a sum of each proposal's own individual real_impact (which
+  // wouldn't account for actions interacting on the same terrain).
+  const [aiCombinedImpact, setAiCombinedImpact] = useState(null);
+
+  // AI Response Comparison (Hazard Reader + Strategist + Impact
+  // Evaluator, Backend/main.py POST /ai/response/compare) -- mirrors
+  // the AI Prevention state block above exactly.
+  const [aiResponseLoading, setAiResponseLoading] = useState(false);
+  const [aiResponseResult, setAiResponseResult] = useState(null);
+  const [aiResponseError, setAiResponseError] = useState(null);
+  const [addedResponseProposalKeys, setAddedResponseProposalKeys] = useState({});
+
+  // HUD map-frame state -- mapBearing mirrors the map's real bearing (for
+  // the compass badge, updated from maplibre's own 'rotate' event, not
+  // invented); floodLayerVisible mirrors the real flood-overlay-layer's
+  // visibility, toggled through the HUD's "layers" control.
+  const [mapBearing, setMapBearing] = useState(0);
+  const [floodLayerVisible, setFloodLayerVisible] = useState(true);
 
   const activeToolRef = useRef(null);
   const planTypeRef = useRef('response');
@@ -2669,7 +5217,12 @@ export default function PlanWorkspace() {
     }
     if (!beforeMapContainer.current || !afterMapContainer.current) return;
 
-    // Compute bbox from action coordinates, fallback to full DEM bounds
+    // Frame the thumbnail around the REAL flooded area, not just the
+    // placed actions — zooming tightly to a small action cluster can crop
+    // into one uniformly-flooded patch of a much larger flood and render
+    // as a solid color block with no visible street detail (the image is
+    // fine; only the camera was wrong). Widen that box to also include
+    // every action's coordinates so placed markers stay in frame.
     var actions = lastActionsRef.current;
     var lons = [], lats = [];
     actions.forEach(function (a) {
@@ -2678,14 +5231,23 @@ export default function PlanWorkspace() {
     });
     var pad = 0.005;
     var fb = preventionResult.flood_image_bounds;
+    var floodedBbox = preventionResult.before && preventionResult.before.flooded_bbox;
     var w, s, e, n;
-    if (lons.length > 0) {
+    if (floodedBbox) {
+      w = floodedBbox[0]; s = floodedBbox[1]; e = floodedBbox[2]; n = floodedBbox[3];
+    } else if (lons.length > 0) {
       w = Math.min.apply(null, lons) - pad;
       s = Math.min.apply(null, lats) - pad;
       e = Math.max.apply(null, lons) + pad;
       n = Math.max.apply(null, lats) + pad;
     } else {
       w = fb[0]; s = fb[1]; e = fb[2]; n = fb[3];
+    }
+    if (lons.length > 0) {
+      w = Math.min(w, Math.min.apply(null, lons) - pad);
+      s = Math.min(s, Math.min.apply(null, lats) - pad);
+      e = Math.max(e, Math.max.apply(null, lons) + pad);
+      n = Math.max(n, Math.max.apply(null, lats) + pad);
     }
     var fitBounds = [[w, s], [e, n]];
     var imgCoords = [[fb[0], fb[3]], [fb[2], fb[3]], [fb[2], fb[1]], [fb[0], fb[1]]];
@@ -2732,7 +5294,13 @@ export default function PlanWorkspace() {
       if (beforeMapRef.current) { beforeMapRef.current.remove(); beforeMapRef.current = null; }
       if (afterMapRef.current) { afterMapRef.current.remove(); afterMapRef.current = null; }
     };
-  }, [preventionResult]);
+    // showBreakdown is a real dependency, not just a lint requirement: the
+    // container divs below are only rendered when `!showBreakdown`, so they
+    // unmount/remount as it toggles. Without this, returning from the full
+    // report re-creates the container DOM nodes but this effect never
+    // re-runs (preventionResult hasn't changed), leaving the new nodes with
+    // no maplibre map attached — a blank box with no error.
+  }, [preventionResult, showBreakdown]);
 
   // Stage 2: mount per-action mini maps (before + after) when breakdown is shown
   useEffect(() => {
@@ -2760,12 +5328,26 @@ export default function PlanWorkspace() {
     // 500m in degrees (approximate at 33°N)
     var degPer500m = 0.0045;
 
-    rows.forEach(function (row, i) {
+    // Each row needs TWO maplibre maps, and each map holds its own WebGL
+    // context. A browser allows only about 16 live contexts per page and
+    // silently kills the least-recently-used one to stay under that --
+    // which took out THIS page's main map (its style goes null, and every
+    // later Map call on it throws). An eight-action plan alone asks for 16
+    // mini-maps. So rows are mounted only while they are on screen and
+    // torn down once they scroll away, which keeps the live count to the
+    // couple of rows actually visible no matter how long the plan is.
+    function rowBounds(i) {
+      var row = rows[i];
       var lat = row.lat != null ? row.lat : (lastActionsRef.current[i] && lastActionsRef.current[i].lat);
       var lon = row.lon != null ? row.lon : (lastActionsRef.current[i] && lastActionsRef.current[i].lon);
-      var fitBounds = (lat != null && lon != null)
+      return (lat != null && lon != null)
         ? [[lon - degPer500m, lat - degPer500m], [lon + degPer500m, lat + degPer500m]]
         : [[fb[0], fb[1]], [fb[2], fb[3]]];
+    }
+
+    function mountRow(i) {
+      if (breakdownMapRefs.current[i] || breakdownAfterMapRefs.current[i]) return;
+      var fitBounds = rowBounds(i);
 
       var beforeContainer = breakdownMapContainers.current[i];
       if (beforeContainer) {
@@ -2775,8 +5357,6 @@ export default function PlanWorkspace() {
           mb.addLayer({ id: 'flood-bd-b-layer', type: 'raster', source: 'flood-bd-b', paint: { 'raster-opacity': 0.78 } });
         });
         breakdownMapRefs.current[i] = mb;
-      } else {
-        breakdownMapRefs.current[i] = null;
       }
 
       var afterContainer = breakdownAfterMapContainers.current[i];
@@ -2787,21 +5367,56 @@ export default function PlanWorkspace() {
           ma.addLayer({ id: 'flood-bd-a-layer', type: 'raster', source: 'flood-bd-a', paint: { 'raster-opacity': 0.78 } });
         });
         breakdownAfterMapRefs.current[i] = ma;
-      } else {
-        breakdownAfterMapRefs.current[i] = null;
       }
+    }
+
+    function unmountRow(i) {
+      if (breakdownMapRefs.current[i]) { breakdownMapRefs.current[i].remove(); breakdownMapRefs.current[i] = null; }
+      if (breakdownAfterMapRefs.current[i]) { breakdownAfterMapRefs.current[i].remove(); breakdownAfterMapRefs.current[i] = null; }
+    }
+
+    var indexByElement = new Map();
+    rows.forEach(function (row, i) {
+      var el = breakdownMapContainers.current[i];
+      if (el) indexByElement.set(el, i);
     });
 
+    // No IntersectionObserver (older browser, jsdom): fall back to mounting
+    // every row, which is the previous behaviour -- a full breakdown beats
+    // an empty one, and the context guard above keeps a loss from throwing.
+    if (typeof IntersectionObserver === 'undefined') {
+      rows.forEach(function (row, i) { mountRow(i); });
+      return function () { rows.forEach(function (row, i) { unmountRow(i); }); };
+    }
+
+    // rootMargin mounts a row just before it scrolls in, so the map has
+    // started loading by the time it is actually looked at.
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (entry) {
+        var i = indexByElement.get(entry.target);
+        if (i === undefined) return;
+        if (entry.isIntersecting) mountRow(i);
+        else unmountRow(i);
+      });
+    }, { rootMargin: '300px' });
+
+    indexByElement.forEach(function (i, el) { io.observe(el); });
+
     return function () {
-      breakdownMapRefs.current.forEach(function (m) { if (m) m.remove(); });
+      io.disconnect();
+      rows.forEach(function (row, i) { unmountRow(i); });
       breakdownMapRefs.current = [];
-      breakdownAfterMapRefs.current.forEach(function (m) { if (m) m.remove(); });
       breakdownAfterMapRefs.current = [];
     };
-  }, [showBreakdown, breakdownResult]);
+  }, [showBreakdown, breakdownResult, preventionResult]);
 
   var causeType = scenario && scenario.cause_type;
-  const TOOLS = planType === 'response' ? RESPONSE_TOOLS : filterToolsByCauseType(PREVENTION_TOOLS, causeType);
+  const TOOLS = planType === 'response'
+    ? (causeType === 'rainfall' ? RAINFALL_RESPONSE_TOOLS
+      : causeType === 'drainage_failure' ? DRAINAGE_FAILURE_RESPONSE_TOOLS
+      : causeType === 'dam_release' ? DAM_RELEASE_RESPONSE_TOOLS
+      : RESPONSE_TOOLS)
+    : filterToolsByCauseType(PREVENTION_TOOLS, causeType);
   const responseRules = getResponseRules(scenario);
 
   // Single bundle of every data source a validator may need. Same idea as
@@ -2830,6 +5445,8 @@ export default function PlanWorkspace() {
       waterBodiesGeoJSON: waterBodiesDataRef.current,
       facilitiesGeoJSON: facilitiesDataRef.current,
       greeneryGeoJSON: greeneryDataRef.current,
+      drainageRiskGeoJSON: drainageRiskDataRef.current,
+      roadLowPointsGeoJSON: roadLowPointsDataRef.current,
       buildingPoints: buildingPointsRef.current,
       floodedRoadsGeoJSON: floodedRoadsFCRef.current,
       floodGrid: floodGridRef.current,
@@ -2868,6 +5485,34 @@ export default function PlanWorkspace() {
       window.removeEventListener('focus', checkDrift);
       document.removeEventListener('visibilitychange', checkDrift);
     };
+  }, [scenario]);
+
+  // Rainfall's own validation layers — terrain-derived drainage-risk
+  // zones and road low points (Backend/scripts/build_drainage_risk.py).
+  // Independent of the flood depth grid below: rainfall does not
+  // validate against a modeled flood extent, it validates against where
+  // urban drainage actually fails.
+  useEffect(() => {
+    if (!scenario) return;
+    let cancelled = false;
+
+    Promise.all([
+      fetch('/data/drainage_risk.geojson').then(function (r) { return r.json(); }),
+      fetch('/data/road_low_points.geojson').then(function (r) { return r.json(); }),
+    ])
+      .then(function (results) {
+        if (cancelled) return;
+        drainageRiskDataRef.current = results[0];
+        roadLowPointsDataRef.current = results[1];
+        setRainfallLayersStatus('ready');
+      })
+      .catch(function (err) {
+        if (cancelled) return;
+        console.error('drainage-risk layers failed', err);
+        setRainfallLayersStatus('error');
+      });
+
+    return function () { cancelled = true; };
   }, [scenario]);
 
   // Pull the real depth of the water at every cell, for the water level
@@ -3066,7 +5711,27 @@ export default function PlanWorkspace() {
       pitch: 45,
     });
 
-    mapRef.current.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+    // Custom HUD controls (zoom/compass/layers) replace the default
+    // control widget so they can match the dashboard's dark/lime style --
+    // still driven by the same real maplibre methods/events underneath.
+    mapRef.current.on('rotate', function () { setMapBearing(mapRef.current.getBearing()); });
+
+    // MapLibre caches the container's width/height at creation time and
+    // reuses them for every pixel<->lngLat conversion after that -- it has
+    // no way to know the container was resized unless told. The sidebar
+    // and tool panels here are absolutely-positioned overlays (not flex
+    // siblings), so they shouldn't push this container's size around, but
+    // a page-level scrollbar appearing/disappearing (e.g. a taller tool
+    // hint pushing body content past the viewport), a window resize, or a
+    // browser/OS zoom change all shrink or grow this div without
+    // maplibre ever finding out -- every click is then converted through a
+    // stale transform until something (e.g. zooming, which recomputes the
+    // transform as a side effect) forces a resize. A ResizeObserver is the
+    // only way to catch every possible cause rather than chasing each one.
+    const mapResizeObserver = new ResizeObserver(function () {
+      if (mapRef.current) mapRef.current.resize();
+    });
+    mapResizeObserver.observe(mapContainer.current);
 
     mapRef.current.on('load', async () => {
       const map = mapRef.current;
@@ -3179,6 +5844,97 @@ export default function PlanWorkspace() {
         console.error('facilities.geojson failed (hospital/shelter checks will be skipped)', err);
       }
 
+      // The honest edge of the demo. On the page where actions are
+      // placed, a user must be able to see where terrain data stops --
+      // outside it, "no risk zone here" means "not modeled", not "safe".
+      try {
+        const modeled = await (await fetch('/data/modeled_area.geojson')).json();
+        map.addSource('modeled-area', { type: 'geojson', data: modeled });
+        map.addLayer({
+          id: 'modeled-area-outline',
+          type: 'line',
+          source: 'modeled-area',
+          paint: {
+            'line-color': '#D946EF',
+            'line-width': 3,
+            'line-dasharray': [3, 2],
+            'line-opacity': 0.9,
+          },
+        });
+      } catch (err) {
+        console.error('modeled_area.geojson failed', err);
+      }
+
+      // RAINFALL drainage-risk zones + road low points. Drawn on the plan
+      // page (not just the map page) because this is where actions are
+      // actually placed — a planner needs to see WHERE to click.
+      try {
+        const risk = await (await fetch('/data/drainage_risk.geojson')).json();
+        map.addSource('plan-drainage-risk', { type: 'geojson', data: risk });
+        map.addLayer({
+          id: 'plan-drainage-risk-fill',
+          type: 'fill',
+          source: 'plan-drainage-risk',
+          paint: {
+            'fill-color': [
+              'match', ['get', 'risk_class'],
+              'severe', '#b91c1c',
+              'high', '#ea580c',
+              'moderate', '#f59e0b',
+              '#f59e0b',
+            ],
+            'fill-opacity': 0.4,
+          },
+        });
+        map.addLayer({
+          id: 'plan-drainage-risk-outline',
+          type: 'line',
+          source: 'plan-drainage-risk',
+          paint: {
+            'line-color': [
+              'match', ['get', 'risk_class'],
+              'severe', '#7f1d1d',
+              'high', '#9a3412',
+              'moderate', '#92400e',
+              '#92400e',
+            ],
+            'line-width': 1,
+          },
+        });
+      } catch (err) {
+        console.error('drainage_risk.geojson failed (rainfall zone checks will be skipped)', err);
+      }
+
+      try {
+        const lowPts = await (await fetch('/data/road_low_points.geojson')).json();
+        map.addSource('plan-road-low-points', { type: 'geojson', data: lowPts });
+        map.addLayer({
+          id: 'plan-road-low-points-sag',
+          type: 'circle',
+          source: 'plan-road-low-points',
+          filter: ['==', ['get', 'kind'], 'sag'],
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 2, 18, 4],
+            'circle-color': '#0891b2',
+            'circle-opacity': 0.5,
+          },
+        });
+        map.addLayer({
+          id: 'plan-road-low-points-underpass',
+          type: 'circle',
+          source: 'plan-road-low-points',
+          filter: ['==', ['get', 'kind'], 'underpass'],
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 4, 18, 9],
+            'circle-color': '#1d4ed8',
+            'circle-stroke-width': 2,
+            'circle-stroke-color': '#ffffff',
+          },
+        });
+      } catch (err) {
+        console.error('road_low_points.geojson failed (rainfall road-closure checks will be skipped)', err);
+      }
+
       // Green spaces — open ground for helicopter landing zones (Phase 3).
       try {
         const greenery = await (await fetch('/data/greenery.geojson')).json();
@@ -3270,6 +6026,27 @@ export default function PlanWorkspace() {
         }, 0);
       });
 
+      // Temporary diversion / bypass paths (Drainage Failure). A simple
+      // straight connector, not a terrain-aligned structure like the
+      // embankment line -- this marks an intended flow path for a works
+      // crew, not a permanent build.
+      map.addSource('drain-bypass-lines', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'drain-bypass-lines-outline',
+        type: 'line',
+        source: 'drain-bypass-lines',
+        paint: { 'line-color': '#ffffff', 'line-width': 6, 'line-opacity': 0.9 },
+      });
+      map.addLayer({
+        id: 'drain-bypass-lines-layer',
+        type: 'line',
+        source: 'drain-bypass-lines',
+        paint: { 'line-color': '#6d28d9', 'line-width': 3, 'line-dasharray': [1, 1.4] },
+      });
+
       map.addSource('evacuation-zones', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -3350,24 +6127,58 @@ export default function PlanWorkspace() {
         },
       });
 
-      map.addSource('plan-markers', {
+      // Dam-release time-tiered evacuation zones. Colour bands the real
+      // wave-arrival tier (immediate / soon / later), not a flat colour
+      // like the other evacuation zones -- that tiering IS the point of
+      // this action.
+      map.addSource('dam-tier-zones', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
       });
       map.addLayer({
-        id: 'plan-markers-layer',
-        type: 'circle',
-        source: 'plan-markers',
+        id: 'dam-tier-zones-fill',
+        type: 'fill',
+        source: 'dam-tier-zones',
         paint: {
-          'circle-radius': [
-            'case',
-            ['==', ['get', 'markerType'], 'retentionPond'], 18,
-            11,
-          ],
-          'circle-color': ['get', 'color'],
-          'circle-stroke-width': 3,
-          'circle-stroke-color': '#ffffff',
+          'fill-color': ['match', ['get', 'tier'], 'immediate', '#dc2626', 'soon', '#f59e0b', '#0ea5e9'],
+          'fill-opacity': 0.16,
         },
+      });
+      map.addLayer({
+        id: 'dam-tier-zones-outline',
+        type: 'line',
+        source: 'dam-tier-zones',
+        paint: {
+          'line-color': ['match', ['get', 'tier'], 'immediate', '#991b1b', 'soon', '#92400e', '#0369a1'],
+          'line-width': 2.5,
+        },
+      });
+      map.addLayer({
+        id: 'dam-tier-zones-label',
+        type: 'symbol',
+        source: 'dam-tier-zones',
+        layout: {
+          'text-field': ['get', 'zoneLabel'],
+          'text-size': 11,
+          'text-offset': [0, -0.6],
+          'text-allow-overlap': true,
+        },
+        paint: {
+          'text-color': ['match', ['get', 'tier'], 'immediate', '#991b1b', 'soon', '#92400e', '#0369a1'],
+          'text-halo-color': '#ffffff',
+          'text-halo-width': 2.5,
+        },
+      });
+
+      // Source only — no circle layer rendered from it. The persistent
+      // emoji marker (see persistentMarkersRef below) is the single icon
+      // per plan item; a colored circle layer used to render underneath
+      // it too, which duplicated that icon with an unlabelled colour
+      // swatch. The source stays so setData() below keeps working, but
+      // nothing draws from it now.
+      map.addSource('plan-markers', {
+        type: 'geojson',
+        data: { type: 'FeatureCollection', features: [] },
       });
 
       map.addSource('embankment-lines', {
@@ -3503,6 +6314,18 @@ export default function PlanWorkspace() {
       map.on('click', function (ev) {
         const toolKey = activeToolRef.current;
 
+        if (typeof window !== 'undefined' && window.__mohafizDebugMarkers) {
+          // Temporary debug aid — compares the raw click pixel to the
+          // lngLat maplibre resolved it to, so a mismatch between "where
+          // I clicked" and "where the marker ends up" can be isolated to
+          // either this click-to-coordinate step or the later render step.
+          console.log('[click-debug]', {
+            pixel: { x: ev.point.x, y: ev.point.y },
+            lngLat: { lng: ev.lngLat.lng, lat: ev.lngLat.lat },
+            devicePixelRatio: window.devicePixelRatio,
+          });
+        }
+
         if (toolKey === 'setStart') {
           setStartPoint({ lat: ev.lngLat.lat, lon: ev.lngLat.lng });
           return;
@@ -3510,7 +6333,12 @@ export default function PlanWorkspace() {
 
         if (toolKey) {
           var clickCauseType = scenario && scenario.cause_type;
-          const pool = planTypeRef.current === 'response' ? RESPONSE_TOOLS : filterToolsByCauseType(PREVENTION_TOOLS, clickCauseType);
+          const pool = planTypeRef.current === 'response'
+            ? (clickCauseType === 'rainfall' ? RAINFALL_RESPONSE_TOOLS
+              : clickCauseType === 'drainage_failure' ? DRAINAGE_FAILURE_RESPONSE_TOOLS
+              : clickCauseType === 'dam_release' ? DAM_RELEASE_RESPONSE_TOOLS
+              : RESPONSE_TOOLS)
+            : filterToolsByCauseType(PREVENTION_TOOLS, clickCauseType);
           const toolDef = pool.find(function (t) { return t.key === toolKey; });
 
           // Check if this is a custom action from CUSTOM_ACTIONS registry
@@ -3591,6 +6419,8 @@ export default function PlanWorkspace() {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- fires from the map's async 'load' event callback, not synchronously during the effect body
       setStatus('ready');
     });
+
+    return function () { mapResizeObserver.disconnect(); };
   }, [scenario]);
 
   useEffect(() => {
@@ -3602,7 +6432,13 @@ export default function PlanWorkspace() {
     const features = scenario.flooded_roads.map(function (coords, i) {
       return {
         type: 'Feature',
-        properties: { roadIndex: i, closed: closedRoads.some(function (r) { return r.roadIndex === i; }) },
+        properties: {
+          roadIndex: i,
+          // Same geometry-aware test as the impact report -- an AI-added
+          // closure has no roadIndex, so index-only matching left it red.
+          closed: roadClosedByAny({ type: 'Feature', properties: { roadIndex: i },
+                                    geometry: { type: 'LineString', coordinates: coords } }, closedRoads),
+        },
         geometry: { type: 'LineString', coordinates: coords },
       };
     });
@@ -3654,6 +6490,26 @@ export default function PlanWorkspace() {
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !map.getSource) return;
+    const src = map.getSource('drain-bypass-lines');
+    if (!src) return;
+
+    const bypasses = markers.filter(function (m) { return m.type === 'drainBypass' && m.bypassLine; });
+
+    src.setData({
+      type: 'FeatureCollection',
+      features: bypasses.map(function (m) {
+        return {
+          type: 'Feature',
+          properties: {},
+          geometry: { type: 'LineString', coordinates: m.bypassLine },
+        };
+      }),
+    });
+  }, [markers]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !map.getSource) return;
     const src = map.getSource('warning-zones');
     if (!src) return;
 
@@ -3674,6 +6530,36 @@ export default function PlanWorkspace() {
     });
   }, [markers]);
 
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !map.getSource) return;
+    const src = map.getSource('dam-tier-zones');
+    if (!src) return;
+
+    const zones = markers.filter(function (m) {
+      return m.type === 'damEvacZone' && m.params && Number(m.params.radiusM) > 0;
+    });
+
+    src.setData({
+      type: 'FeatureCollection',
+      features: zones.map(function (m, i) {
+        const radiusM = Number(m.params.radiusM);
+        const tier = (m.info && m.info.tier) || 'later';
+        const arrivalMinutes = m.info && m.info.arrivalMinutes;
+        const circle = turf.circle([m.lon, m.lat], radiusM / 1000, { steps: 64, units: 'kilometers' });
+        circle.properties = {
+          tier: tier,
+          // Word + real countdown, readable straight off the map without
+          // clicking — e.g. "Zone 1 · Soon · ~32 min", never a range next
+          // to a specific number that looked like it disagreed with it.
+          zoneLabel: 'Zone ' + (i + 1) + ' · ' + tierLabel(tier) +
+            (typeof arrivalMinutes === 'number' ? ' · ' + formatCountdown(arrivalMinutes) : ''),
+        };
+        return circle;
+      }),
+    });
+  }, [markers]);
+
   // Persistent emoji markers — one maplibregl.Marker per plan marker,
   // showing the recognizable intervention icon (🌳, 🧱, 🌊, etc.)
   var persistentMarkersRef = useRef({});
@@ -3687,36 +6573,45 @@ export default function PlanWorkspace() {
       activeUids[m._uid] = true;
       if (!current[m._uid]) {
         var el = document.createElement('div');
-        el.style.fontSize = '20px';
+        // 1.7x the old 20px — anchor stays 'center' below, which maplibre
+        // implements as a CSS translate(-50%,-50%) on this element, so it
+        // stays correctly centered on [m.lon, m.lat] at any font size.
+        el.style.fontSize = '34px';
         el.style.lineHeight = '1';
         el.style.textAlign = 'center';
         el.style.pointerEvents = 'none';
         el.style.textShadow = '0 1px 4px rgba(0,0,0,0.5)';
-        el.style.position = 'relative';
+        // Never set position here: .maplibregl-marker is position:absolute /
+        // top:0 / left:0, and maplibre translates from that origin. An inline
+        // position:relative drops the marker into the canvas container's
+        // normal flow, so every icon lands offset from its real lng/lat. The
+        // absolute badge below still anchors correctly to the marker.
         el.textContent = m.emoji;
 
         // Same-type markers dropped on top of each other are fanned out
         // along a spiral and numbered, so the second never hides the
         // first. The offset is display-only — m.lat / m.lon stay exact.
+        // Spread is scaled up to match the larger icon so two 34px emoji
+        // don't still overlap the way two 20px ones would at the old radius.
         if (m.stackIndex) {
           const angle = (m.stackIndex * 137.5) * Math.PI / 180;
-          const spread = 12 + m.stackIndex * 5;
+          const spread = 20 + m.stackIndex * 8;
           el.style.transform = 'translate(' + Math.round(Math.cos(angle) * spread) + 'px, ' +
             Math.round(Math.sin(angle) * spread) + 'px)';
 
           const badge = document.createElement('span');
           badge.textContent = String(m.stackIndex + 1);
           badge.style.position = 'absolute';
-          badge.style.top = '-5px';
-          badge.style.right = '-9px';
-          badge.style.minWidth = '13px';
-          badge.style.padding = '0 3px';
-          badge.style.borderRadius = '7px';
+          badge.style.top = '-6px';
+          badge.style.right = '-11px';
+          badge.style.minWidth = '16px';
+          badge.style.padding = '0 4px';
+          badge.style.borderRadius = '8px';
           badge.style.background = m.color;
           badge.style.color = '#ffffff';
-          badge.style.fontSize = '9px';
+          badge.style.fontSize = '11px';
           badge.style.fontWeight = '800';
-          badge.style.lineHeight = '13px';
+          badge.style.lineHeight = '16px';
           badge.style.textShadow = 'none';
           badge.style.boxShadow = '0 0 0 1.5px #ffffff';
           badge.style.fontFamily = 'system-ui, sans-serif';
@@ -3726,6 +6621,21 @@ export default function PlanWorkspace() {
         current[m._uid] = new maplibregl.Marker({ element: el, anchor: 'center' })
           .setLngLat([m.lon, m.lat])
           .addTo(map);
+
+        if (typeof window !== 'undefined' && window.__mohafizDebugMarkers) {
+          // Temporary debug aid for the click-vs-render investigation —
+          // compares the stored lon/lat against where maplibre actually
+          // painted the element, in screen pixels, after layout settles.
+          setTimeout(function () {
+            var rect = el.getBoundingClientRect();
+            var screenPt = map.project([m.lon, m.lat]);
+            console.log('[marker-debug]', m.type, {
+              storedLonLat: [m.lon, m.lat],
+              mapProjectedPx: { x: screenPt.x, y: screenPt.y },
+              renderedCenterPx: { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 },
+            });
+          }, 0);
+        }
       }
     });
 
@@ -3758,7 +6668,6 @@ export default function PlanWorkspace() {
         el.style.textAlign = 'center';
         el.style.pointerEvents = 'none';
         el.style.textShadow = '0 1px 4px rgba(0,0,0,0.5)';
-        el.style.position = 'relative';
         el.textContent = '🚧';
 
         const badge = document.createElement('span');
@@ -3801,8 +6710,13 @@ export default function PlanWorkspace() {
   // Identity of the diversion currently awaiting confirmation. Stamped on
   // the result so an answer from a PREVIOUS popup can never be shown
   // against a different placement.
-  const diversionCheckKey = (pendingAction && pendingAction.toolKey === 'diversion')
-    ? [pendingAction.lat, pendingAction.lng, pendingAction.closureU, pendingAction.closureV].join('|')
+  // Keyed on 'closeRoad' now that Road closure & diversion is one merged
+  // action: the check runs against the SAME road/point being closed (its
+  // own u/v, already on resolveCloseFloodedRoad's payload), asking "with
+  // this road closed too, does a detour still exist?" — not a separate
+  // pre-existing closure the way the old standalone diversion tool needed.
+  const diversionCheckKey = (pendingAction && pendingAction.toolKey === 'closeRoad')
+    ? [pendingAction.lat, pendingAction.lng, pendingAction.roadU, pendingAction.roadV].join('|')
     : null;
 
   useEffect(() => {
@@ -3815,8 +6729,8 @@ export default function PlanWorkspace() {
       body: JSON.stringify({
         diversion_lat: pendingAction.lat,
         diversion_lon: pendingAction.lng,
-        closure_u: pendingAction.closureU,
-        closure_v: pendingAction.closureV,
+        closure_u: pendingAction.roadU,
+        closure_v: pendingAction.roadV,
         water_level_m: scenario.water_level_m,
         closed_edges: closedEdgesPayload(),
       }),
@@ -4000,6 +6914,9 @@ export default function PlanWorkspace() {
     const toolKey = pendingAction.toolKey;
     const toolDef = PREVENTION_TOOLS.find(function (t) { return t.key === toolKey; })
       || RESPONSE_TOOLS.find(function (t) { return t.key === toolKey; })
+      || RAINFALL_RESPONSE_TOOLS.find(function (t) { return t.key === toolKey; })
+      || DRAINAGE_FAILURE_RESPONSE_TOOLS.find(function (t) { return t.key === toolKey; })
+      || DAM_RELEASE_RESPONSE_TOOLS.find(function (t) { return t.key === toolKey; })
       || CUSTOM_ACTIONS.find(function (a) { return a.key === toolKey; });
     const forms = actionForms[toolKey] || {};
 
@@ -4048,6 +6965,16 @@ export default function PlanWorkspace() {
           return;
         }
       }
+    }
+
+    // Road closure & diversion: "valid only if an alternate route exists"
+    // is a hard gate, not advisory — checked here too (not just via the
+    // submit button's disabled state) so this can never be bypassed.
+    if (toolKey === 'closeRoad' && activeDiversionCheck && activeDiversionCheck.checked &&
+      activeDiversionCheck.alternative_exists === false) {
+      setToolError('No alternate route exists outside the flood — closing this road would cut this area off entirely. Pick a different closure point.');
+      setTimeout(function () { setToolError(null); }, 5000);
+      return;
     }
 
     // Response actions have their own submit path — a road closure is
@@ -4212,7 +7139,7 @@ export default function PlanWorkspace() {
 
     // Closing a road is not a marker — it changes which roads the rest of
     // the plan can use, so it stays in closedRoads where it already was.
-    if (toolDef.key === 'closeRoad') {
+    if (toolDef.key === 'closeRoad' || toolDef.key === 'rainRoadClosure') {
       const rawDuration = forms.durationHr;
       const durationHr = (rawDuration === undefined || rawDuration === null || String(rawDuration).trim() === '')
         ? null
@@ -4222,6 +7149,7 @@ export default function PlanWorkspace() {
       const closure = {
         _uid: roadUid,
         planType: 'response',
+        actionType: toolDef.key,
         roadIndex: pendingAction.floodedRoadIndex,
         lat: pendingAction.lat,
         lon: pendingAction.lng,
@@ -4232,9 +7160,14 @@ export default function PlanWorkspace() {
         depthM: pendingAction.depthM,
         durationHr: durationHr,
       };
+      if (toolDef.key === 'rainRoadClosure') {
+        closure.lowPointKind = pendingAction.lowPointKind;
+        closure.dropM = pendingAction.dropM;
+        closure.hasAlternate = pendingAction.hasAlternate;
+      }
       setClosedRoads(function (prev) { return prev.concat([closure]); });
       setUndoStack(function (prev) { return prev.concat([{ type: 'closedRoad', uid: roadUid }]); });
-      playInterventionAnimation(mapRef.current, 'closeRoad', pendingAction.lng, pendingAction.lat);
+      playInterventionAnimation(mapRef.current, toolDef.key, pendingAction.lng, pendingAction.lat);
       setPendingAction(null);
       return;
     }
@@ -4254,16 +7187,16 @@ export default function PlanWorkspace() {
       };
     } else if (toolDef.key === 'evacuationZone') {
       info = computeEvacuationZoneStats(pendingAction.lat, pendingAction.lng, Number(forms.radiusM), scenario, geoData);
-    } else if (toolDef.key === 'reliefCamp') {
+    } else if (toolDef.key === 'reliefMedicalPost') {
       info = {
+        nearestZoneM: pendingAction.nearestZoneM,
         nearestFloodM: pendingAction.nearestFloodM,
+        roadName: pendingAction.roadName,
+        roadHighwayType: pendingAction.roadHighwayType,
+        roadDistanceM: pendingAction.roadDistanceM,
         snappedFacilityName: pendingAction.snappedFacilityName,
         snappedFacilityAmenity: pendingAction.snappedFacilityAmenity,
         snapDistanceM: pendingAction.snapDistanceM,
-      };
-    } else if (toolDef.key === 'medicalPost') {
-      info = {
-        nearestFloodM: pendingAction.nearestFloodM,
         nearestHospitalName: pendingAction.nearestHospitalName,
         nearestHospitalM: pendingAction.nearestHospitalM,
       };
@@ -4312,6 +7245,96 @@ export default function PlanWorkspace() {
           selfFloodDepthM: pendingAction.selfFloodDepthM,
         }
       );
+    } else if (toolDef.key === 'rainWarning') {
+      info = Object.assign(
+        computeWarningCoverage(pendingAction.lat, pendingAction.lng, Number(forms.coverageRadiusM), geoData),
+        {
+          snappedFacilityName: pendingAction.snappedFacilityName,
+          snappedFacilityAmenity: pendingAction.snappedFacilityAmenity,
+          snapDistanceM: pendingAction.snapDistanceM,
+        }
+      );
+    } else if (toolDef.key === 'rainEvacZone') {
+      info = computeRainfallZoneStats(pendingAction.lat, pendingAction.lng, Number(forms.radiusM), geoData);
+    } else if (toolDef.key === 'rainWaterRescue') {
+      info = { zoneClass: pendingAction.zoneClass, zoneMaxSinkM: pendingAction.zoneMaxSinkM };
+    } else if (toolDef.key === 'rainMedicalPost') {
+      info = {
+        nearestZoneM: pendingAction.nearestZoneM,
+        roadName: pendingAction.roadName,
+        roadHighwayType: pendingAction.roadHighwayType,
+        roadDistanceM: pendingAction.roadDistanceM,
+        nearestHospitalName: pendingAction.nearestHospitalName,
+        nearestHospitalM: pendingAction.nearestHospitalM,
+      };
+    } else if (toolDef.key === 'rainReliefCamp') {
+      info = {
+        nearestZoneM: pendingAction.nearestZoneM,
+        roadName: pendingAction.roadName,
+        roadHighwayType: pendingAction.roadHighwayType,
+        roadDistanceM: pendingAction.roadDistanceM,
+        snappedFacilityName: pendingAction.snappedFacilityName,
+        snappedFacilityAmenity: pendingAction.snappedFacilityAmenity,
+        snapDistanceM: pendingAction.snapDistanceM,
+      };
+    } else if (toolDef.key === 'drainBlockageClearance') {
+      info = {
+        roadName: pendingAction.roadName,
+        roadHighwayType: pendingAction.roadHighwayType,
+        highwayClass: pendingAction.highwayClass,
+        depthM: pendingAction.depthM,
+      };
+    } else if (toolDef.key === 'drainPumpDeployment') {
+      info = {
+        lowPointKind: pendingAction.lowPointKind,
+        dropM: pendingAction.dropM,
+        currentDepthM: pendingAction.currentDepthM,
+      };
+    } else if (toolDef.key === 'drainSewerOverflow') {
+      info = {
+        junctionDegree: pendingAction.junctionDegree,
+        depthM: pendingAction.depthM,
+        contaminationWarning: true,
+      };
+    } else if (toolDef.key === 'drainVectorControl') {
+      info = { depthM: pendingAction.depthM };
+    } else if (toolDef.key === 'drainBypass') {
+      info = {
+        originDepthM: pendingAction.originDepthM,
+        destDepthM: pendingAction.destDepthM,
+        distanceM: pendingAction.distanceM,
+      };
+    } else if (toolDef.key === 'damWarningPoint') {
+      info = {
+        distanceFromDamKm: pendingAction.distanceFromDamKm,
+        arrivalMinutes: pendingAction.arrivalMinutes,
+        dischargeCusecs: pendingAction.dischargeCusecs,
+        snappedFacilityName: pendingAction.snappedFacilityName,
+        snappedFacilityAmenity: pendingAction.snappedFacilityAmenity,
+        snapDistanceM: pendingAction.snapDistanceM,
+      };
+    } else if (toolDef.key === 'damEvacZone') {
+      info = {
+        distanceFromDamKm: pendingAction.distanceFromDamKm,
+        arrivalMinutes: pendingAction.arrivalMinutes,
+        tier: pendingAction.tier,
+        dischargeCusecs: pendingAction.dischargeCusecs,
+      };
+    } else if (toolDef.key === 'damCrossingClosure') {
+      info = {
+        distanceFromDamKm: pendingAction.distanceFromDamKm,
+        arrivalMinutes: pendingAction.arrivalMinutes,
+        dischargeCusecs: pendingAction.dischargeCusecs,
+      };
+    } else if (toolDef.key === 'damRallyPoint') {
+      info = {
+        walkMinutes: pendingAction.walkMinutes,
+        arrivalMinutes: pendingAction.arrivalMinutes,
+        distanceFromDamKm: pendingAction.distanceFromDamKm,
+        dischargeCusecs: pendingAction.dischargeCusecs,
+      };
+    } else if (toolDef.key === 'damReleaseTracking') {
+      info = {};
     }
 
     const params = {};
@@ -4467,19 +7490,73 @@ export default function PlanWorkspace() {
           setCustomNotes(function (p) { return p.filter(function (n) { return n._uid !== targetUid; }); });
           break;
       }
+      // If this action came from an AI proposal, release that card too.
+      // Without this the marker vanished from the map while the card
+      // still read "Added to plan", so the user could neither see the
+      // action nor add it back -- the one thing Undo has to get right
+      // if someone is meant to drop their own attempt and apply the
+      // AI plan instead.
+      if (target.proposalKey) {
+        var release = function (prevKeys) {
+          var next = Object.assign({}, prevKeys);
+          delete next[target.proposalKey];
+          return next;
+        };
+        if (target.keySet === 'response') setAddedResponseProposalKeys(release);
+        else setAddedProposalKeys(release);
+      }
+
       return prev.slice(0, targetIdx).concat(prev.slice(targetIdx + 1));
     });
   }
 
+  // Clears the plan the user is actually looking at -- not both.
+  // This used to wipe markers, embankments, closures and notes for
+  // EVERY plan type, so pressing Clear on the Prevention tab silently
+  // deleted a finished Response plan on the other tab. It also left
+  // both AI proposal-card maps untouched, so every card still read
+  // "Added to plan" for actions that no longer existed and could not
+  // be added back.
   function clearAll() {
-    setMarkers([]);
-    setEmbankments([]);
-    setClosedRoads([]);
-    setCustomNotes([]);
-    setUndoStack([]);
-    setPreventionResult(null);
-    setBreakdownResult(null);
-    setShowBreakdown(false);
+    var target = planType;
+    var keep = function (item) { return item.planType !== target; };
+
+    setMarkers(function (prev) { return prev.filter(keep); });
+    setEmbankments(function (prev) { return prev.filter(keep); });
+    setClosedRoads(function (prev) { return prev.filter(keep); });
+    setCustomNotes(function (prev) { return prev.filter(keep); });
+
+    // Drop only this plan type's undo entries, by looking up what each
+    // one still points at. Entries whose object is already gone are
+    // dropped too -- they can never be undone again.
+    setUndoStack(function (prev) {
+      return prev.filter(function (entry) {
+        switch (entry.type) {
+          case 'marker':
+            return markers.some(function (m) { return m._uid === entry.uid && m.planType !== target; });
+          case 'embankment':
+            return embankments.some(function (e) { return e._uid === entry.uid && e.planType !== target; });
+          case 'closedRoad':
+            return closedRoads.some(function (r) { return r._uid === entry.uid && r.planType !== target; });
+          case 'customNote':
+            return customNotes.some(function (n) { return n._uid === entry.uid && n.planType !== target; });
+          default:
+            return false;
+        }
+      });
+    });
+
+    // Release this plan type's AI cards so the generated plan can be
+    // applied again straight after clearing a manual attempt.
+    if (target === 'response') {
+      setAddedResponseProposalKeys({});
+      setResponseImpactResult(null);
+    } else {
+      setAddedProposalKeys({});
+      setPreventionResult(null);
+      setBreakdownResult(null);
+      setShowBreakdown(false);
+    }
   }
 
   function buildPreventionActions() {
@@ -4509,6 +7586,46 @@ export default function PlanWorkspace() {
     return actions;
   }
 
+  // Saves this plan run to the user's account -- only when logged in
+  // (mohafiz_token present), fire-and-forget so it never blocks the
+  // report the user actually asked for. Same Bearer-token pattern
+  // Backend/main.py's get_current_user_id decodes (issued at /login),
+  // and the real placed markers/embankments/closedRoads at this exact
+  // moment -- not a re-derived guess.
+  function savePlanIfLoggedIn(planTypeToSave, reportSummary) {
+    var token = localStorage.getItem('mohafiz_token');
+    if (!token || !scenario) return;
+
+    var scenarioSnapshot = {
+      cause_type: (scenario.params && scenario.params.cause_type) || scenario.cause_type,
+      water_level_m: scenario.water_level_m,
+      params: (scenario.params && scenario.params.params) || null,
+    };
+
+    var actionsSnapshot = planTypeToSave === 'response'
+      ? {
+          markers: markers.filter(function (m) { return m.planType === 'response'; }),
+          closedRoads: closedRoads,
+        }
+      : {
+          markers: markers.filter(function (m) { return m.planType === 'prevention'; }),
+          embankments: embankments.filter(function (e) { return e.planType === 'prevention'; }),
+        };
+
+    fetch(API_URL + '/plans/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+      body: JSON.stringify({
+        plan_type: planTypeToSave,
+        scenario_snapshot: scenarioSnapshot,
+        actions: actionsSnapshot,
+        report_summary: reportSummary || null,
+      }),
+    }).catch(function (err) {
+      console.error('Saving plan to account failed:', err);
+    });
+  }
+
   async function runPreventionSim() {
     setPreventionLoading(true);
     setPreventionError(null);
@@ -4533,6 +7650,7 @@ export default function PlanWorkspace() {
       var data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Simulation failed');
       setPreventionResult(data);
+      savePlanIfLoggedIn('prevention', data);
     } catch (err) {
       setPreventionError(err.message);
     } finally {
@@ -4565,6 +7683,572 @@ export default function PlanWorkspace() {
     } finally {
       setBreakdownLoading(false);
     }
+  }
+
+  // ---------------------------------------------------------------------
+  // AI Prevention Proposer -- calls the real backend endpoint
+  // (Backend/main.py POST /ai/prevention/suggest), which runs the real
+  // Hazard Analyst + Proposer against the SAME simulation data and the
+  // SAME validation rules every manually-placed action is checked
+  // against (Backend/prevention_validation.py, ported from this file's
+  // own validatePlacement). The AI never gets to assert something is
+  // true -- every field rendered below (real_impact, the trace log) is
+  // exactly what the backend computed, not client-side invention.
+  // ---------------------------------------------------------------------
+  async function runAiSuggest() {
+    setAiSuggestLoading(true);
+    setAiSuggestError(null);
+    setAiSuggestResult(null);
+    setAiCombinedImpact(null);
+    setAddedProposalKeys({});
+
+    var existingPlanActions = buildPreventionActions().map(function (a) {
+      return { lon: a.lon, lat: a.lat, type: a.type };
+    });
+
+    try {
+      var res = await fetch(API_URL + '/ai/prevention/suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cause_type: scenario.cause_type,
+          water_level_m: scenario.water_level_m,
+          existing_plan_actions: existingPlanActions,
+          // Room for a real multi-measure plan. The proposer now places
+          // several structures per zone; a cap of 4 truncated it back to
+          // the old one-or-two-action plan that showed no visible impact.
+          max_proposals: 20,
+        }),
+      });
+      var data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'AI suggestion failed');
+      data.generatedAt = Date.now();
+      setAiSuggestResult(data);
+
+      // Real combined before/after for the WHOLE proposed plan -- the
+      // exact same /prevention/simulate endpoint "Apply Prevention"
+      // already calls, run against all accepted proposals together, so
+      // interaction effects between actions are captured for real
+      // instead of summing each proposal's own isolated real_impact.
+      if (data.proposals && data.proposals.length > 0) {
+        var aiActions = data.proposals.map(function (p, i) { return proposalToPreventionAction(-1000 - i, p); });
+        var scenarioParams = (scenario.params && scenario.params.params) ? scenario.params.params : {};
+        var causeType = (scenario.params && scenario.params.cause_type) ? scenario.params.cause_type : scenario.cause_type;
+        try {
+          var simRes = await fetch(API_URL + '/prevention/simulate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              cause_type: causeType,
+              params: scenarioParams,
+              water_level_m: scenario.water_level_m,
+              actions: aiActions,
+            }),
+          });
+          var simData = await simRes.json();
+          if (simRes.ok) setAiCombinedImpact(simData);
+        } catch (simErr) {
+          console.error('AI combined-impact simulation failed:', simErr);
+        }
+      }
+    } catch (err) {
+      setAiSuggestError(err.message || 'Could not reach the AI Prevention Proposer — check the backend is running.');
+    } finally {
+      setAiSuggestLoading(false);
+    }
+  }
+
+  // Converts one AI proposal into the PreventionAction shape
+  // /prevention/simulate expects (Backend/main.py's _build_terrain_args),
+  // matching buildPreventionActions()'s own conversion. Only retentionPond
+  // needs a key remap: the proposer's real default params use "area_m2"
+  // (Backend/ai_proposer.py _default_parameters) but _build_terrain_args
+  // only recognizes "surface_area_m2" or "area".
+  function proposalToPreventionAction(uid, proposal) {
+    var action = {
+      uid: uid,
+      type: proposal.action_type,
+      lat: proposal.location.lat,
+      lon: proposal.location.lon,
+      params: Object.assign({}, proposal.parameters),
+    };
+    if (proposal.action_type === 'embankment') {
+      action.line_coords = proposal.real_impact && proposal.real_impact.line_coords;
+    }
+    if (proposal.action_type === 'retentionPond' && proposal.parameters) {
+      action.params.area = proposal.parameters.area_m2;
+    }
+    return action;
+  }
+
+  // Adds every accepted proposal that hasn't already been added to the
+  // real plan in one go (the spec's "Apply This Plan" button) -- reuses
+  // addAiProposalToPlan per-proposal so each one goes through the exact
+  // same real backend calls (embankment-compare) / real marker builder
+  // a single "Add to plan" click would.
+  function applyFullAiPlan() {
+    if (!aiSuggestResult || !aiSuggestResult.proposals) return;
+    aiSuggestResult.proposals.forEach(function (p, i) {
+      // Index included so this matches PreventionPlanPanel's own
+      // proposalKeyFor exactly -- without it, Apply-all wrote keys the
+      // cards never read, so every card stayed on "Add to plan".
+      var key = p.action_type + '_' + p.location.lon.toFixed(6) + '_' + p.location.lat.toFixed(6) + '_' + i;
+      if (!addedProposalKeys[key]) addAiProposalToPlan(p, key);
+    });
+  }
+
+  // ---------------------------------------------------------------------
+  // AI Response Comparison -- calls the real backend endpoint
+  // (Backend/main.py POST /ai/response/compare), which runs the real
+  // Hazard Reader + Strategist + Impact Evaluator against the SAME
+  // response-action validation rules a manual click faces
+  // (Backend/response_validation.py, ported from this file's own
+  // resolveWarningPoint/resolveEvacuationZone/resolveCloseFloodedRoad/
+  // resolveBoatLaunch/resolveReliefMedicalPost). Every proposal's
+  // validated_payload and real_coverage below is exactly what the
+  // backend computed -- never client-side invention.
+  // ---------------------------------------------------------------------
+  function buildExistingResponseActions() {
+    var actions = markers.filter(function (m) { return m.planType === 'response'; }).map(function (m) {
+      return { type: m.type, lat: m.lat, lon: m.lon, params: m.params || {} };
+    });
+    closedRoads.forEach(function (r) {
+      // Use the closure's OWN action type. Hard-coding 'closeRoad' sent
+      // a rainfall rainRoadClosure or a dam damCrossingClosure to the
+      // backend labelled as a river-overflow action, so the Hazard
+      // Reader could not match it against this scenario's own rules and
+      // treated an already-closed road as still open.
+      actions.push({ type: r.actionType || 'closeRoad', lat: r.lat, lon: r.lon, road_u: r.roadU, road_v: r.roadV });
+    });
+    return actions;
+  }
+
+  async function runAiResponseCompare() {
+    setAiResponseLoading(true);
+    setAiResponseError(null);
+    setAiResponseResult(null);
+    setAddedResponseProposalKeys({});
+
+    try {
+      var res = await fetch(API_URL + '/ai/response/compare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          cause_type: (scenario.params && scenario.params.cause_type) || scenario.cause_type,
+          water_level_m: scenario.water_level_m,
+          // Rainfall gates every action on the real PMD band, not a
+          // modelled depth, so the band has to go with the request.
+          rainfall_band: (scenario.rainfall_band && scenario.rainfall_band.band) || null,
+          existing_response_actions: buildExistingResponseActions(),
+          // Room for a real multi-action plan across both zones (up to
+          // 5 action types each). At 4 the plan could never place a
+          // boat launch or relief post, so the Impact Report's
+          // rescue-staging and relief/medical coverage were stuck at 0%
+          // however good the rest of the plan was.
+          max_proposals: 30,
+        }),
+      });
+      var data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'AI response comparison failed');
+      data.generatedAt = Date.now();
+      setAiResponseResult(data);
+    } catch (err) {
+      setAiResponseError(err.message || 'Could not reach the AI Response Comparison — check the backend is running.');
+    } finally {
+      setAiResponseLoading(false);
+    }
+  }
+
+  // Turns one accepted AI response proposal into a REAL plan marker/
+  // closure, built straight from the backend's own validated_payload
+  // (already checked against the real placement rules -- no client-side
+  // re-validation or re-computation needed), mirroring submitResponseAction's
+  // own real record shapes exactly.
+  // The backend names response-action parameters in snake_case
+  // (ai_response_strategist._default_parameters: radius_m,
+  // coverage_radius_m) but every real placement in this file -- the
+  // form fields, the map circle rendering, and the Response Impact
+  // Report's own coverage maths -- reads the camelCase form keys
+  // (radiusM, coverageRadiusM). Copying the backend's params straight
+  // onto the marker therefore produced a marker whose radius was
+  // literally `undefined`: the AI's own report said 14% evacuation
+  // coverage while the placed zone covered 0 buildings and the impact
+  // report stayed at 0% -- "radius — undefined, no flooding inside this
+  // zone". Translate the keys so a proposal the AI validated is the
+  // SAME action a human click would have produced.
+  function aiParamsToFormParams(actionType, aiParams) {
+    var p = Object.assign({}, aiParams || {});
+    function rename(from, to) {
+      if (p[from] !== undefined && p[to] === undefined) p[to] = p[from];
+    }
+    rename('radius_m', 'radiusM');
+    rename('coverage_radius_m', 'coverageRadiusM');
+    rename('duration_hr', 'durationHr');
+    rename('boat_count', 'boatCount');
+    rename('shelter_capacity', 'shelterCapacity');
+    rename('medical_capacity', 'medicalCapacity');
+    rename('teams_available', 'teamsAvailable');
+    // Real defaults, matching each tool's own formField default, so an
+    // AI action can never land on the map with no radius at all even if
+    // the backend adds a new action type before this map is updated.
+    // Cover every scenario's equivalent action, not just river
+    // overflow's names -- a rainfall rainEvacZone or a dam damEvacZone
+    // with no radius renders as a zero-size circle covering nobody.
+    // Values mirror the backend's PLANNED_EVAC_RADIUS_M /
+    // PLANNED_WARNING_RADIUS_M so a placed marker matches what the AI
+    // actually planned and what the impact report measured.
+    if (['evacuationZone', 'rainEvacZone', 'damEvacZone'].indexOf(actionType) !== -1
+        && p.radiusM === undefined) p.radiusM = 800;
+    if (['warningPoint', 'rainWarning', 'damWarningPoint'].indexOf(actionType) !== -1
+        && p.coverageRadiusM === undefined) p.coverageRadiusM = 1200;
+    return p;
+  }
+
+  function addAiResponseProposalToPlan(proposal, proposalKey) {
+    var payload = proposal.validated_payload || {};
+
+    if (ROAD_CLOSURE_ACTION_TYPES.indexOf(proposal.action_type) !== -1) {
+      var roadUid = nextUid();
+      var closure = {
+        _uid: roadUid,
+        planType: 'response',
+        actionType: proposal.action_type,
+        roadIndex: null,
+        lat: payload.lat,
+        lon: payload.lon,
+        roadName: payload.road_name,
+        roadHighwayType: payload.road_highway_type,
+        roadU: payload.road_u,
+        roadV: payload.road_v,
+        depthM: payload.depth_m,
+        durationHr: null,
+        aiGenerated: true,
+      };
+      setClosedRoads(function (prev) { return prev.concat([closure]); });
+      // Carry the AI proposal's key on the undo entry -- see undoLast.
+      setUndoStack(function (prev) { return prev.concat([{ type: 'closedRoad', uid: roadUid, proposalKey: proposalKey, keySet: 'response' }]); });
+      playInterventionAnimation(mapRef.current, 'closeRoad', payload.lon, payload.lat);
+      setAddedResponseProposalKeys(function (prev) { var next = Object.assign({}, prev); next[proposalKey] = true; return next; });
+      return;
+    }
+
+    // Look the action up across EVERY scenario's response tool list,
+    // not just river overflow's. This was RESPONSE_TOOLS only, so a
+    // drainage-failure or rainfall proposal (drainBlockageClearance,
+    // rainEvacZone, ...) found no toolDef and this function returned
+    // silently -- the "Add to plan" button appeared to do nothing at
+    // all, with no error anywhere, because the early return is
+    // indistinguishable from a click that never happened.
+    var toolDef = findResponseToolDef(proposal.action_type);
+    if (!toolDef) {
+      setToolError('That action type is not available for this scenario.');
+      setTimeout(function () { setToolError(null); }, 4000);
+      return;
+    }
+    var marker = {
+      _uid: nextUid(),
+      planType: 'response',
+      type: proposal.action_type,
+      label: toolDef.label,
+      emoji: toolDef.emoji,
+      color: toolDef.color,
+      effect: toolDef.effect || {},
+      effectLabel: toolDef.effectLabel || null,
+      lat: payload.lat,
+      lon: payload.lon,
+      params: aiParamsToFormParams(proposal.action_type, proposal.parameters),
+      aiGenerated: true,
+    };
+    // The plan list renders each marker from marker.info using the SAME
+    // camelCase field names a manual placement produces (info.radiusM,
+    // info.buildingCount, ...). An AI marker previously carried none of
+    // them, so the summary rendered literally "NaNm radius · undefined
+    // buildings · no flooding inside this zone" for a zone the backend
+    // had actually measured. The backend already computes every one of
+    // these in compute_real_coverage_impact -- translate, don't recompute.
+    var cov = proposal.real_coverage || {};
+    var info = {};
+    // Grouped by the KIND of action, not one scenario's names -- the
+    // plan summary reads these camelCase fields for every scenario, so
+    // matching only 'evacuationZone'/'warningPoint'/'boatLaunch' left a
+    // rainfall or dam action with an empty info object and a summary
+    // line reading "NaNm radius / undefined buildings".
+    if (['evacuationZone', 'rainEvacZone', 'damEvacZone'].indexOf(proposal.action_type) !== -1) {
+      info.radiusM = cov.radius_m;
+      info.buildingCount = cov.buildings_covered;
+      info.maxDepthM = cov.max_depth_m;
+      info.floodedPercent = cov.flooded_percent;
+    } else if (['warningPoint', 'rainWarning', 'damWarningPoint'].indexOf(proposal.action_type) !== -1) {
+      info.radiusM = cov.radius_m;
+      info.buildingCount = cov.buildings_covered;
+      info.estimatedPeople = cov.estimated_people;
+    } else if (['boatLaunch', 'rainWaterRescue'].indexOf(proposal.action_type) !== -1) {
+      info.maxDepthNearbyM = cov.max_depth_nearby_m;
+      info.zoneClass = payload.zone_class;
+    } else if (['drainPumpDeployment', 'drainBlockageClearance', 'drainBypass',
+                'drainSewerOverflow', 'drainVectorControl'].indexOf(proposal.action_type) !== -1) {
+      info.depthM = payload.depth_m;
+      info.lowPointKind = payload.low_point_kind;
+    } else if (proposal.action_type === 'damRallyPoint') {
+      info.walkMinutes = payload.walk_minutes;
+      info.arrivalMinutes = payload.arrival_minutes;
+    }
+    // Every dam action carries the wave countdown its whole scenario is
+    // organised around, plus the distance the countdown is derived from.
+    // distanceFromDamKm was missing here while the plan summary calls
+    // info.distanceFromDamKm.toFixed(1) for damWarningPoint, damEvacZone
+    // and damCrossingClosure -- so applying an AI dam plan threw
+    // "Cannot read properties of undefined (reading 'toFixed')" and blanked
+    // the whole page. Same for dischargeCusecs, read via .toLocaleString().
+    // SYNC: response_validation_dam._arrival_payload.
+    if (payload.arrival_minutes !== undefined) info.arrivalMinutes = payload.arrival_minutes;
+    if (payload.tier !== undefined) info.tier = payload.tier;
+    if (payload.distance_from_dam_km !== undefined) info.distanceFromDamKm = payload.distance_from_dam_km;
+    if (payload.discharge_cusecs !== undefined) info.dischargeCusecs = payload.discharge_cusecs;
+    if (payload.snapped_facility_name) {
+      info.snappedFacilityName = payload.snapped_facility_name;
+      info['Snapped to'] = payload.snapped_facility_name;
+    }
+    // The AI's own stated reason for THIS placement, carried onto the
+    // marker so it is visible where the action lives (plan summary /
+    // marker details) instead of only in the proposal panel that
+    // disappears once the plan is applied.
+    if (proposal.ai_reasoning) info.aiReasoning = proposal.ai_reasoning;
+    if (proposal.zone_description) info.aiZone = proposal.zone_description;
+    marker.info = info;
+    setMarkers(function (prev) { return prev.concat([marker]); });
+    setUndoStack(function (prev) { return prev.concat([{ type: 'marker', uid: marker._uid, proposalKey: proposalKey, keySet: 'response' }]); });
+    playInterventionAnimation(mapRef.current, proposal.action_type, payload.lon, payload.lat);
+    setAddedResponseProposalKeys(function (prev) { var next = Object.assign({}, prev); next[proposalKey] = true; return next; });
+  }
+
+  function applyFullAiResponsePlan() {
+    if (!aiResponseResult || !aiResponseResult.proposals) return;
+    aiResponseResult.proposals.forEach(function (p, i) {
+      // Index included so this matches ResponseComparisonPanel's own
+      // proposalKeyFor exactly -- without it Apply-all wrote keys the
+      // cards never read, so every card stayed on "Add to plan".
+      var key = p.action_type + '_' + p.location.lon.toFixed(6) + '_' + p.location.lat.toFixed(6) + '_' + i;
+      if (!addedResponseProposalKeys[key]) addAiResponseProposalToPlan(p, key);
+    });
+  }
+
+  // Real defaults for the action-specific parameters the AI proposer
+  // doesn't set itself (Backend/ai_proposer.py's _default_parameters
+  // only fills embankment/retentionPond/widenChannel -- these four
+  // action types are more about WHERE than "how much", so the AI
+  // reasoning never needed to specify a value). Same defaults each
+  // tool's own formFields already use, so an AI-added marker is
+  // indistinguishable from a manually-placed one with default settings.
+  function defaultParamsForAiAction(actionType) {
+    if (actionType === 'desilt') return { length: 100, depthToRemove: 0.5 };
+    if (actionType === 'clearDrains') return { sectionLength: 30 };
+    if (actionType === 'warningGauge') return { warningLevelM: 2, alertType: 'siren' };
+    if (actionType === 'greenBuffer') return { bufferWidth: 10, vegetationType: 'native_trees' };
+    return {};
+  }
+
+  // Turns one accepted AI proposal into a REAL plan marker/embankment --
+  // never automatic, only ever called from the "Add to plan" button
+  // click, same rule as every other action this session. Mirrors
+  // submitPendingAction's own prevention-plan submit path exactly, so
+  // an AI-added action behaves identically to a manually-placed one
+  // (shows in the plan summary, counts toward Apply Prevention, etc.).
+  function addAiProposalToPlan(proposal, proposalKey) {
+    var toolDef = PREVENTION_TOOLS.find(function (t) { return t.key === proposal.action_type; });
+    if (!toolDef) return;
+
+    if (proposal.action_type === 'embankment') {
+      var lineCoords = proposal.real_impact && proposal.real_impact.line_coords;
+      if (!lineCoords) {
+        setToolError('This AI proposal is missing its wall geometry — cannot add it.');
+        setTimeout(function () { setToolError(null); }, 4000);
+        return;
+      }
+      var lengthM = Number((proposal.parameters && proposal.parameters.length_m) || 50);
+      var heightM = Number((proposal.parameters && proposal.parameters.height) || 1.5);
+      fetch(API_URL + '/embankment-compare', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ line_coords: lineCoords, height_m: heightM, water_level_m: scenario.water_level_m }),
+      })
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+          var embUid = nextUid();
+          var embRecord = {
+            _uid: embUid,
+            planType: 'prevention',
+            lengthM: lengthM,
+            heightM: heightM,
+            material: 'earthen',
+            lineCoords: lineCoords,
+            anchorLng: proposal.location.lon,
+            anchorLat: proposal.location.lat,
+            waterwayDistanceM: null,
+            before: data.before,
+            after: data.after,
+            difference: data.difference,
+            aiGenerated: true,
+          };
+          setEmbankments(function (prev) { return prev.concat([embRecord]); });
+          setUndoStack(function (prev) { return prev.concat([{ type: 'embankment', uid: embUid, proposalKey: proposalKey, keySet: 'prevention' }]); });
+          playInterventionAnimation(mapRef.current, 'embankment', proposal.location.lon, proposal.location.lat);
+          setAddedProposalKeys(function (prev) { var next = Object.assign({}, prev); next[proposalKey] = true; return next; });
+        })
+        .catch(function (err) {
+          console.error('AI embankment comparison failed:', err);
+          setToolError('Failed to calculate flood impact for this AI proposal — check backend is running.');
+          setTimeout(function () { setToolError(null); }, 4000);
+        });
+      return;
+    }
+
+    var params;
+    if (proposal.action_type === 'widenChannel') {
+      params = { newWidth: proposal.parameters.new_width_m, length: proposal.parameters.section_length_m };
+    } else if (proposal.action_type === 'retentionPond') {
+      params = { area: proposal.parameters.area_m2, depth: proposal.parameters.depth_m };
+    } else {
+      // removeEncroachment has no formFields at all; desilt/clearDrains/
+      // warningGauge/greenBuffer get real tool defaults (see above).
+      params = defaultParamsForAiAction(proposal.action_type);
+    }
+
+    var payload = { lng: proposal.location.lon, lat: proposal.location.lat };
+
+    // Attach the real waterway this action sits on, exactly as a manual
+    // click does via resolvePlacement's findNearestWaterwaySegment.
+    // Without it every AI-added desilt/clearDrains reached the backend
+    // with target_waterway_id = null, and flood_engine.compute_capacity_gain
+    // SKIPS any capacity action that has no waterway id -- so the whole
+    // AI prevention plan scored a runoff coefficient of 0.6 -> 0.6 and
+    // the impact report honestly showed no change at all.
+    //
+    // The point is NOT moved: it already passed the same real placement
+    // rules a click faces, and bank-anchored actions are deliberately
+    // offset from the channel. Only the id is looked up, with a reach
+    // wide enough to cover those offsets.
+    var WATERWAY_LINKED_TARGET_TYPES = ['waterway', 'waterwayWithRoom', 'waterwayBank'];
+    if (WATERWAY_LINKED_TARGET_TYPES.indexOf(toolDef.targetType) >= 0) {
+      var snap = findNearestWaterwaySegment(payload, buildGeoData().waterwaysGeoJSON, 120);
+      if (snap.accepted) {
+        payload.targetWaterwayId = snap.waterwayId;
+        payload.targetSegmentName = snap.segmentName;
+      }
+    }
+
+    var marker = buildMarker(toolDef, payload, params, 'prevention');
+    marker.aiGenerated = true;
+    setMarkers(function (prev) { return prev.concat([marker]); });
+    setUndoStack(function (prev) { return prev.concat([{ type: 'marker', uid: marker._uid, proposalKey: proposalKey, keySet: 'prevention' }]); });
+    playInterventionAnimation(mapRef.current, toolDef.key, proposal.location.lon, proposal.location.lat);
+    setAddedProposalKeys(function (prev) { var next = Object.assign({}, prev); next[proposalKey] = true; return next; });
+  }
+
+  // A maplibre map that lost its WebGL context keeps its object identity
+  // but nulls its style, and every Map method reads through that style
+  // (Map.getLayer is `return this.style.getLayer(id)`). So a plain
+  // `if (map)` check passes and the call still throws "Cannot read
+  // properties of null". The context genuinely does get dropped here: a
+  // browser allows only ~16 live WebGL contexts per page and the impact
+  // breakdown mounts two mini-maps per action, so a plan with more than
+  // about seven actions costs this map its context.
+  function liveMap() {
+    var m = mapRef.current;
+    return m && m.style ? m : null;
+  }
+
+  // HUD map-frame controls -- every one drives a real maplibre method or
+  // browser API, never a no-op placeholder.
+  function hudZoomIn() { var m = liveMap(); if (m) m.zoomIn(); }
+  function hudZoomOut() { var m = liveMap(); if (m) m.zoomOut(); }
+  function hudResetBearing() { var m = liveMap(); if (m) m.easeTo({ bearing: 0, pitch: 0, duration: 400 }); }
+  function hudToggleFloodLayer() {
+    var map = liveMap();
+    if (!map || !map.getLayer('flood-overlay-layer')) return;
+    var next = !floodLayerVisible;
+    map.setLayoutProperty('flood-overlay-layer', 'visibility', next ? 'visible' : 'none');
+    setFloodLayerVisible(next);
+  }
+  function hudLocateMe() {
+    if (!navigator.geolocation) {
+      setToolNotice('Location is not available in this browser.');
+      setTimeout(function () { setToolNotice(null); }, 3500);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        var m = liveMap();
+        if (m) {
+          m.flyTo({ center: [pos.coords.longitude, pos.coords.latitude], zoom: 15, duration: 900 });
+        }
+      },
+      function () {
+        setToolNotice('Could not get your location — check location permissions.');
+        setTimeout(function () { setToolNotice(null); }, 3500);
+      },
+      { timeout: 8000 }
+    );
+  }
+
+  function handlePrintReport() {
+    const items = buildReportItems(markers, closedRoads);
+    const counts = buildReportCounts(items);
+    savePlanIfLoggedIn('response', { counts: counts, itemCount: items.length });
+    const html = buildReportHtml(scenario, items, counts);
+    const w = window.open('', '_blank');
+    if (!w) {
+      setToolNotice('Your browser blocked the report window — allow pop-ups for this site and try again.');
+      setTimeout(function () { setToolNotice(null); }, 5000);
+      return;
+    }
+    w.document.open();
+    w.document.write(html);
+    w.document.close();
+    // document.write on a fresh window does not reliably fire 'load' in
+    // every browser, so a short fixed delay is more consistent than
+    // depending on onload before invoking the native print dialog.
+    setTimeout(function () {
+      try { w.focus(); w.print(); } catch (err) { /* user closed the tab */ }
+    }, 300);
+  }
+
+  function handleDownloadReportText() {
+    const items = buildReportItems(markers, closedRoads);
+    const counts = buildReportCounts(items);
+    savePlanIfLoggedIn('response', { counts: counts, itemCount: items.length });
+    const text = buildReportText(scenario, items, counts);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'mohafiz-response-plan-' + Date.now() + '.txt';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+  }
+
+  // River Overflow + Rainfall + Dam Release measure risk EXPOSURE
+  // (evacuation/rescue/relief/warning/rally coverage); Drainage Failure
+  // measures INFRASTRUCTURE FIXES (area addressed / overflow points
+  // warned) instead, since that scenario's actions repair the drain
+  // network rather than move people. Either way, none of these change
+  // the hazard itself, and all four reuse buildGeoData() — the exact
+  // same bundle every "Check this action" placement validator reads —
+  // so before/after are computed off real, live simulation data.
+  function buildResponseImpactReport() {
+    const geoData = buildGeoData();
+    const responseMarkers = markers.filter(function (m) { return m.planType === 'response'; });
+    const result = causeType === 'rainfall'
+      ? buildRainfallResponseImpact(geoData, responseMarkers, closedRoads)
+      : causeType === 'drainage_failure'
+        ? buildDrainageFailureResponseImpact(scenario, geoData, responseMarkers)
+        : causeType === 'dam_release'
+          ? buildDamReleaseResponseImpact(scenario, geoData, responseMarkers, closedRoads)
+          : buildRiverOverflowResponseImpact(scenario, geoData, responseMarkers, closedRoads);
+    setResponseImpactResult(result);
+    savePlanIfLoggedIn('response', result);
   }
 
   if (!scenario) {
@@ -4600,7 +8284,7 @@ export default function PlanWorkspace() {
   }).length;
 
   return (
-    <div style={{ position: 'fixed', inset: 0, background: '#0f172a' }}>
+    <div style={{ position: 'fixed', inset: 0, background: '#020B09' }}>
       <div
         style={{
           position: 'absolute',
@@ -4608,7 +8292,8 @@ export default function PlanWorkspace() {
           left: 0,
           right: 0,
           zIndex: 999,
-          background: 'rgba(15,23,42,0.96)',
+          background: 'rgba(6,45,41,0.96)',
+          borderBottom: '1px solid #3E5C56',
           padding: '10px 16px',
           display: 'flex',
           alignItems: 'center',
@@ -4620,8 +8305,8 @@ export default function PlanWorkspace() {
           onClick={function () { router.push('/map'); }}
           style={{
             background: 'transparent',
-            border: '1px solid #475569',
-            color: '#e2e8f0',
+            border: '1px solid #3E5C56',
+            color: '#F2F8F5',
             borderRadius: 8,
             padding: '6px 12px',
             cursor: 'pointer',
@@ -4631,15 +8316,30 @@ export default function PlanWorkspace() {
           ← Map
         </button>
 
-        <div style={{ display: 'flex', gap: 4, background: '#1e293b', padding: 4, borderRadius: 10 }}>
+        <button
+          onClick={function () { router.push('/'); }}
+          style={{
+            background: 'transparent',
+            border: '1px solid #3E5C56',
+            color: '#F2F8F5',
+            borderRadius: 8,
+            padding: '6px 12px',
+            cursor: 'pointer',
+            fontSize: 13,
+          }}
+        >
+          🏠 Home
+        </button>
+
+        <div style={{ display: 'flex', gap: 4, background: '#0A3D37', padding: 4, borderRadius: 10 }}>
           <button
             onClick={function () { setPlanType('response'); setActiveTool(null); }}
             style={{
               padding: '6px 14px',
               borderRadius: 7,
               border: 'none',
-              background: planType === 'response' ? '#dc2626' : 'transparent',
-              color: planType === 'response' ? 'white' : '#94a3b8',
+              background: planType === 'response' ? '#C7FF28' : 'transparent',
+              color: planType === 'response' ? '#062D29' : '#DCEFE9',
               fontWeight: 700,
               fontSize: 12.5,
               cursor: 'pointer',
@@ -4653,8 +8353,8 @@ export default function PlanWorkspace() {
               padding: '6px 14px',
               borderRadius: 7,
               border: 'none',
-              background: planType === 'prevention' ? '#0d9488' : 'transparent',
-              color: planType === 'prevention' ? 'white' : '#94a3b8',
+              background: planType === 'prevention' ? '#C7FF28' : 'transparent',
+              color: planType === 'prevention' ? '#062D29' : '#DCEFE9',
               fontWeight: 700,
               fontSize: 12.5,
               cursor: 'pointer',
@@ -4664,14 +8364,13 @@ export default function PlanWorkspace() {
           </button>
         </div>
 
-        <div style={{ fontSize: 10, color: '#64748b', marginLeft: 12 }}>
-          Planning tool — for real emergencies call <b style={{ color: '#e2e8f0' }}>Rescue 1122</b>
+        <div style={{ fontSize: 10, color: '#DCEFE9', opacity: 0.6, marginLeft: 12 }}>
+          Planning tool — for real emergencies call <b style={{ color: '#F2F8F5' }}>Rescue 1122</b>
         </div>
-        <div style={{ display: 'flex', gap: 14, marginLeft: 'auto', fontSize: 11.5, color: '#94a3b8' }}>
-          <span><b style={{ color: '#f87171' }}>{scenario.affected_building_count}</b> buildings</span>
-          <span><b style={{ color: '#f87171' }}>{scenario.flooded_road_count}</b> roads flooded</span>
-          <span><b style={{ color: '#f87171' }}>{hospitalCount}</b> hospitals at risk</span>
-          <span><b style={{ color: '#38bdf8' }}>{scenario.avg_depth_m}m</b> avg depth</span>
+        <div style={{ display: 'flex', gap: 14, marginLeft: 'auto', fontSize: 11.5, color: '#DCEFE9' }}>
+          <span style={{ opacity: 0.85 }}>{scenarioLabel(scenario)}</span>
+          <span style={{ opacity: 0.6 }}>·</span>
+          <span><b style={{ color: '#C7FF28' }}>{levelText(scenario.water_level_m)}</b></span>
         </div>
       </div>
 
@@ -4792,7 +8491,7 @@ export default function PlanWorkspace() {
       })()}
 
       {pendingAction && (function () {
-        const allTools = PREVENTION_TOOLS.concat(RESPONSE_TOOLS).concat(CUSTOM_ACTIONS).concat([CUSTOM_ACTION_TOOL]);
+        const allTools = PREVENTION_TOOLS.concat(RESPONSE_TOOLS).concat(RAINFALL_RESPONSE_TOOLS).concat(DRAINAGE_FAILURE_RESPONSE_TOOLS).concat(DAM_RELEASE_RESPONSE_TOOLS).concat(CUSTOM_ACTIONS).concat([CUSTOM_ACTION_TOOL]);
         const toolDef = allTools.find(function (t) { return t.key === pendingAction.toolKey; });
         if (!toolDef) return null;
         const forms = actionForms[pendingAction.toolKey] || {};
@@ -4840,12 +8539,16 @@ export default function PlanWorkspace() {
         };
 
         let submitLabel = toolDef.submitLabel || 'Add to plan';
-        // The check is advisory, not a veto — but committing against it
-        // should never feel like the default path.
-        const diversionDisagrees = pendingAction.toolKey === 'diversion' &&
-          activeDiversionCheck && activeDiversionCheck.checked &&
-          (activeDiversionCheck.upstream === false || activeDiversionCheck.alternative_exists === false);
-        if (diversionDisagrees) submitLabel = 'Add anyway';
+        // "Valid only if an alternate route exists" is a hard gate here
+        // (the old standalone diversion tool treated this as advisory —
+        // this merged action does not: a road closure with confirmed no
+        // detour cannot be submitted, not just discouraged).
+        const isCloseRoad = pendingAction.toolKey === 'closeRoad';
+        const closeRoadCheckPending = isCloseRoad && (!activeDiversionCheck || activeDiversionCheck.loading);
+        const closeRoadBlocked = isCloseRoad && activeDiversionCheck && activeDiversionCheck.checked &&
+          activeDiversionCheck.alternative_exists === false;
+        if (closeRoadCheckPending) submitLabel = 'Checking for a detour…';
+        else if (closeRoadBlocked) submitLabel = 'No alternate route';
         const inputStyle = { width: '100%', padding: 6, marginTop: 3, marginBottom: 8, borderRadius: 8, border: '1px solid #cbd5e1', boxSizing: 'border-box', fontSize: 13, fontWeight: 600, color: '#0f172a', background: '#ffffff' };
 
         return (
@@ -4955,7 +8658,14 @@ export default function PlanWorkspace() {
               </button>
               <button
                 onClick={submitPendingAction}
-                style={{ flex: 2, padding: 8, borderRadius: 9, border: 'none', background: diversionDisagrees ? '#b45309' : toolDef.color, color: 'white', fontWeight: 700, fontSize: 12, cursor: 'pointer' }}
+                disabled={closeRoadCheckPending || closeRoadBlocked}
+                style={{
+                  flex: 2, padding: 8, borderRadius: 9, border: 'none',
+                  background: closeRoadBlocked ? '#991b1b' : closeRoadCheckPending ? '#94a3b8' : toolDef.color,
+                  color: 'white', fontWeight: 700, fontSize: 12,
+                  cursor: (closeRoadCheckPending || closeRoadBlocked) ? 'not-allowed' : 'pointer',
+                  opacity: (closeRoadCheckPending || closeRoadBlocked) ? 0.85 : 1,
+                }}
               >
                 {submitLabel}
               </button>
@@ -4970,20 +8680,22 @@ export default function PlanWorkspace() {
           top: 60,
           left: 16,
           zIndex: 999,
-          background: 'white',
+          background: '#0A3D37',
+          border: '1px solid #3E5C56',
           borderRadius: 16,
           boxShadow: '0 8px 30px rgba(0,0,0,0.3)',
           padding: 14,
-          width: 250,
+          width: 290,
           maxHeight: 'calc(100vh - 90px)',
           overflowY: 'auto',
+          overflowX: 'hidden',
           fontFamily: 'system-ui, sans-serif',
         }}
       >
-        <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a', marginBottom: 3 }}>
+        <div style={{ fontSize: 13, fontWeight: 800, color: '#F2F8F5', marginBottom: 3 }}>
           {planType === 'response' ? 'Response actions' : 'Prevention measures'}
         </div>
-        <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>
+        <div style={{ fontSize: 11, color: '#DCEFE9', marginBottom: 10 }}>
           {planType === 'response'
             ? 'Actions for the flood happening now'
             : (function () {
@@ -4995,11 +8707,24 @@ export default function PlanWorkspace() {
 
         {planType === 'response' && (function () {
           let tone = null;
+          const isRainfall = causeType === 'rainfall';
           if (!responseRules) {
             tone = {
               bg: '#fefce8', border: '#fde68a', color: '#92400e',
-              text: '⚠️ Response actions are only validated for River Overflow so far. This is a ' +
+              text: '⚠️ Response actions are only validated for River Overflow and Rainfall so far. This is a ' +
                 scenarioLabel(scenario) + ' simulation, which needs its own thresholds, so the actions are locked rather than checked against the wrong rules.',
+            };
+          } else if (isRainfall && rainfallLayersStatus === 'loading') {
+            tone = { bg: '#eff6ff', border: '#bfdbfe', color: '#1e40af', text: '🔄 Loading the drainage-risk layer for this simulation…' };
+          } else if (isRainfall && rainfallLayersStatus === 'error') {
+            tone = {
+              bg: '#fef2f2', border: '#fecaca', color: '#b91c1c',
+              text: '❌ Could not load the drainage-risk layer — actions are locked, because without it nothing can be verified. Check the backend is running.',
+            };
+          } else if (isRainfall) {
+            tone = {
+              bg: '#f0fdf4', border: '#bbf7d0', color: '#166534',
+              text: '✅ Checking against the drainage-risk layer — forecast band ' + rainfallBandLabel(scenario) + '.',
             };
           } else if (floodGridStatus === 'loading') {
             tone = { bg: '#eff6ff', border: '#bfdbfe', color: '#1e40af', text: '🔄 Loading the water depths for this simulation…' };
@@ -5023,14 +8748,15 @@ export default function PlanWorkspace() {
           );
         })()}
 
-        {TOOLS.map(function (tool) {
+        {planType === 'response' && TOOLS.map(function (tool) {
           const active = activeTool === tool.key;
           // A tool is locked when its validation is not written yet, when
           // the scenario has no rules, or while the depth data it checks
           // against has not loaded. Better a disabled button than one
           // that accepts an unverified placement.
           const notBuilt = tool.implemented === false;
-          const locked = planType === 'response' && (notBuilt || !responseRules || floodGridStatus !== 'ready');
+          const dataReady = causeType === 'rainfall' ? rainfallLayersStatus === 'ready' : floodGridStatus === 'ready';
+          const locked = planType === 'response' && (notBuilt || !responseRules || !dataReady);
           return (
             <button
               key={tool.key}
@@ -5045,9 +8771,9 @@ export default function PlanWorkspace() {
                 marginBottom: 5,
                 padding: '8px 10px',
                 borderRadius: 11,
-                border: active ? '2px solid ' + tool.color : '2px solid #e2e8f0',
-                background: active ? tool.color + '15' : '#f8fafc',
-                color: active ? tool.color : '#475569',
+                border: active ? '2px solid ' + tool.color : '2px solid #3E5C56',
+                background: active ? tool.color + '30' : '#062D29',
+                color: active ? tool.color : '#DCEFE9',
                 fontWeight: 700,
                 fontSize: 12,
                 cursor: locked ? 'not-allowed' : 'pointer',
@@ -5058,7 +8784,7 @@ export default function PlanWorkspace() {
               <span style={{ fontSize: 16 }}>{tool.emoji}</span>
               <span style={{ flex: 1 }}>{tool.label}</span>
               {notBuilt && (
-                <span style={{ fontSize: 9, fontWeight: 800, color: '#64748b', background: '#e2e8f0', borderRadius: 5, padding: '1px 5px' }}>
+                <span style={{ fontSize: 9, fontWeight: 800, color: '#DCEFE9', background: '#3E5C56', borderRadius: 5, padding: '1px 5px' }}>
                   P{tool.phase}
                 </span>
               )}
@@ -5066,13 +8792,13 @@ export default function PlanWorkspace() {
           );
         })}
 
-        {activeToolDef && (
+        {planType === 'response' && activeToolDef && (
           <div
             style={{
               marginTop: 8,
               padding: 9,
               borderRadius: 10,
-              background: activeToolDef.color + '12',
+              background: activeToolDef.color + '25',
               color: activeToolDef.color,
               fontSize: 11,
               fontWeight: 600,
@@ -5090,9 +8816,32 @@ export default function PlanWorkspace() {
           </div>
         )}
 
+        {planType === 'prevention' && (
+          <PreventionPlanPanel
+            tools={TOOLS}
+            activeTool={activeTool}
+            setActiveTool={setActiveTool}
+            activeToolDef={activeToolDef}
+            causeType={causeType}
+            aiSuggestLoading={aiSuggestLoading}
+            aiSuggestResult={aiSuggestResult}
+            aiSuggestError={aiSuggestError}
+            aiCombinedImpact={aiCombinedImpact}
+            addedProposalKeys={addedProposalKeys}
+            onRunAiSuggest={runAiSuggest}
+            onAddProposal={addAiProposalToPlan}
+            onApplyFullPlan={applyFullAiPlan}
+            onDismissAiResult={function () {
+              setAiSuggestResult(null);
+              setAiSuggestError(null);
+              setAiCombinedImpact(null);
+            }}
+          />
+        )}
+
         {planType === 'response' && (
-        <div style={{ marginTop: 14, borderTop: '1px solid #e2e8f0', paddingTop: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a', marginBottom: 6 }}>
+        <div style={{ marginTop: 14, borderTop: '1px solid #3E5C56', paddingTop: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#F2F8F5', marginBottom: 6 }}>
             🚑 Rescue routing
           </div>
 
@@ -5102,9 +8851,9 @@ export default function PlanWorkspace() {
               width: '100%',
               padding: '8px',
               borderRadius: 9,
-              border: activeTool === 'setStart' ? '2px solid #2563eb' : '1px solid #e2e8f0',
-              background: activeTool === 'setStart' ? '#eff6ff' : '#f8fafc',
-              color: activeTool === 'setStart' ? '#2563eb' : '#475569',
+              border: activeTool === 'setStart' ? '2px solid #C7FF28' : '1px solid #3E5C56',
+              background: activeTool === 'setStart' ? '#C7FF2822' : '#0E4A43',
+              color: activeTool === 'setStart' ? '#C7FF28' : '#F2F8F5',
               fontSize: 11.5,
               fontWeight: 700,
               cursor: 'pointer',
@@ -5235,11 +8984,36 @@ export default function PlanWorkspace() {
               {routeInfo.error}
             </div>
           )}
+
+          {AI_RESPONSE_SUPPORTED_CAUSE_TYPES.indexOf(causeType) !== -1 ? (
+            <ResponseComparisonPanel
+              aiResponseLoading={aiResponseLoading}
+              aiResponseResult={aiResponseResult}
+              aiResponseError={aiResponseError}
+              addedProposalKeys={addedResponseProposalKeys}
+              onRun={runAiResponseCompare}
+              onAddProposal={addAiResponseProposalToPlan}
+              onApplyFullPlan={applyFullAiResponsePlan}
+              onDismiss={function () { setAiResponseResult(null); setAiResponseError(null); }}
+            />
+          ) : (
+            // Only river_overflow has real response validation rules
+            // ported on the backend -- showing the button for a
+            // scenario without them would let it silently run another
+            // scenario's rules against this one's data, producing
+            // real-looking proposals never checked against the right
+            // physics. All four scenarios are ported now, so this
+            // branch is a guard for any future cause type rather than
+            // something a user should normally see.
+            <div style={{ marginTop: 14, padding: 9, borderRadius: 10, background: '#fefce8', border: '1px solid #fde68a', color: '#92400e', fontSize: 10.5, fontWeight: 600, lineHeight: 1.4 }}>
+              ⚠️ AI Response Plan is not available for this scenario. {scenarioLabel(scenario)} doesn&apos;t have real response validation rules ported yet.
+            </div>
+          )}
         </div>
         )}
 
-        <div style={{ marginTop: 14, borderTop: '1px solid #e2e8f0', paddingTop: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: '#0f172a', marginBottom: 6 }}>
+        <div style={{ marginTop: 14, borderTop: '1px solid #3E5C56', paddingTop: 12 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#F2F8F5', marginBottom: 6 }}>
             ✍️ Other action
           </div>
           <textarea
@@ -5249,13 +9023,15 @@ export default function PlanWorkspace() {
             rows={3}
             style={{
               width: '100%',
-              border: '1px solid #e2e8f0',
+              border: '1px solid #3E5C56',
               borderRadius: 10,
               padding: 8,
               fontSize: 11.5,
               fontFamily: 'system-ui, sans-serif',
               resize: 'vertical',
               boxSizing: 'border-box',
+              background: '#062D29',
+              color: '#F2F8F5',
             }}
           />
 
@@ -5268,8 +9044,8 @@ export default function PlanWorkspace() {
                 padding: '7px',
                 borderRadius: 9,
                 border: 'none',
-                background: '#0f172a',
-                color: 'white',
+                background: '#C7FF28',
+                color: '#062D29',
                 fontSize: 11.5,
                 fontWeight: 700,
                 cursor: 'pointer',
@@ -5386,10 +9162,10 @@ export default function PlanWorkspace() {
               <div style={{ fontSize: 10, color: '#64748b' }}>
                 Try: {(function () {
                   var suggestions = {
-                    rainfall:         '\u201cClear blocked drains\u201d, \u201cBuild a retention pond\u201d, \u201cRaise the road by 1m\u201d',
-                    river_overflow:   '\u201cBuild an embankment\u201d, \u201cRemove encroachment\u201d, \u201cInstall warning gauge\u201d',
-                    drainage_failure: '\u201cDesilt the drain\u201d, \u201cClear blocked drain\u201d, \u201cAdd a drainage channel\u201d',
-                    dam_release:      '\u201cRaise embankments\u201d, \u201cCreate flood storage\u201d, \u201cEarly warning gauge\u201d',
+                    rainfall:         '\u201cUnblock the drain\u201d, \u201cBuild a water storage pond\u201d, \u201cRaise the road by 1m\u201d',
+                    river_overflow:   '\u201cRaise a protective bank\u201d, \u201cClear the blocking structure\u201d, \u201cInstall a flood alert sensor\u201d',
+                    drainage_failure: '\u201cDesilt the nullah\u201d, \u201cUnblock the drain\u201d, \u201cAdd a drainage channel\u201d',
+                    dam_release:      '\u201cRaise protective banks\u201d, \u201cCreate flood storage\u201d, \u201cAdd a flood alert sensor\u201d',
                   };
                   var ct = scenario && scenario.cause_type;
                   return suggestions[ct] || '\u201cRaise the road\u201d, \u201cBuild a drainage channel\u201d, \u201cCreate a flood barrier\u201d';
@@ -5405,40 +9181,56 @@ export default function PlanWorkspace() {
           )}
         </div>
 
-        <div style={{ display: 'flex', gap: 6, marginTop: 12 }}>
-          <button
-            onClick={undoLast}
-            style={{
-              flex: 1,
-              padding: '7px',
-              borderRadius: 9,
-              border: '1px solid #e2e8f0',
-              background: '#f8fafc',
-              color: '#475569',
-              fontSize: 11.5,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            Undo
-          </button>
-          <button
-            onClick={clearAll}
-            style={{
-              flex: 1,
-              padding: '7px',
-              borderRadius: 9,
-              border: '1px solid #fecaca',
-              background: '#fef2f2',
-              color: '#dc2626',
-              fontSize: 11.5,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            Clear
-          </button>
-        </div>
+        {(function () {
+          // Both buttons act on the plan currently open, so say which one
+          // and go dead when there is nothing of it to act on -- a live
+          // "Clear" on an empty prevention plan looked like it had failed
+          // when it was really doing nothing.
+          var inThisPlan = function (item) { return item.planType === planType; };
+          var count = markers.filter(inThisPlan).length +
+                      embankments.filter(inThisPlan).length +
+                      closedRoads.filter(inThisPlan).length +
+                      customNotes.filter(inThisPlan).length;
+          var planWord = planType === 'response' ? 'response' : 'prevention';
+          var disabledStyle = { opacity: 0.4, cursor: 'not-allowed' };
+          var base = {
+            flex: 1, padding: '7px', borderRadius: 9, background: '#062D29',
+            fontSize: 11.5, fontWeight: 600, cursor: 'pointer',
+          };
+          return (
+            <div style={{ marginTop: 12 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  onClick={undoLast}
+                  disabled={count === 0}
+                  title={'Remove the last action added to this ' + planWord + ' plan'}
+                  style={Object.assign({}, base,
+                    { border: '1px solid #3E5C56', color: '#DCEFE9' },
+                    count === 0 ? disabledStyle : null)}
+                >
+                  Undo last
+                </button>
+                <button
+                  onClick={clearAll}
+                  disabled={count === 0}
+                  title={'Remove every action from this ' + planWord + ' plan'}
+                  style={Object.assign({}, base,
+                    { border: '1px solid #FF5A36', color: '#FF5A36' },
+                    count === 0 ? disabledStyle : null)}
+                >
+                  Clear {planWord} plan
+                </button>
+              </div>
+              <div style={{ fontSize: 10, color: '#7FA69C', marginTop: 5, textAlign: 'center' }}>
+                {count === 0
+                  ? 'Nothing placed on this ' + planWord + ' plan yet.'
+                  : count + ' action' + (count === 1 ? '' : 's') + ' on this ' + planWord +
+                    ' plan · your ' + (planType === 'response' ? 'prevention' : 'response') +
+                    ' plan is untouched'}
+              </div>
+            </div>
+          );
+        })()}
 
         {planType === 'prevention' && (function () {
           var prevMarkerCount = markers.filter(function (m) { return m.planType === 'prevention'; }).length;
@@ -5481,7 +9273,8 @@ export default function PlanWorkspace() {
           bottom: 16,
           right: 16,
           zIndex: 999,
-          background: 'white',
+          background: '#0A3D37',
+          border: '1px solid #3E5C56',
           borderRadius: 16,
           boxShadow: '0 8px 30px rgba(0,0,0,0.3)',
           padding: 14,
@@ -5491,12 +9284,56 @@ export default function PlanWorkspace() {
           fontFamily: 'system-ui, sans-serif',
         }}
       >
-        <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a', marginBottom: 8 }}>
+        <div style={{ fontSize: 15, fontWeight: 800, color: '#F2F8F5', marginBottom: 8 }}>
           {planType === 'response' ? '🚨 Response plan' : '🛡️ Prevention plan'}
         </div>
 
+        {planType === 'response' && (currentMarkers.length > 0 || closedRoads.length > 0) && (
+          <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+            <button
+              onClick={handlePrintReport}
+              title="Opens a printable report — use your browser's Print dialog to save it as a PDF"
+              style={{
+                flex: 1, padding: '7px 6px', borderRadius: 9, border: '1px solid #cbd5e1',
+                background: '#0f172a', color: 'white', fontSize: 11, fontWeight: 700, cursor: 'pointer',
+              }}
+            >
+              🖨️ Print / Save PDF
+            </button>
+            <button
+              onClick={handleDownloadReportText}
+              title="Downloads a plain-text copy of the same report"
+              style={{
+                flex: 1, padding: '7px 6px', borderRadius: 9, border: '1px solid #cbd5e1',
+                background: '#f8fafc', color: '#334155', fontSize: 11, fontWeight: 700, cursor: 'pointer',
+              }}
+            >
+              ⬇️ Download .txt
+            </button>
+          </div>
+        )}
+
+        {planType === 'response' &&
+          (currentMarkers.length > 0 || closedRoads.length > 0) &&
+          ((causeType === 'river_overflow' && floodGridStatus === 'ready') ||
+            (causeType === 'rainfall' && rainfallLayersStatus === 'ready') ||
+            (causeType === 'drainage_failure' && floodGridStatus === 'ready' && rainfallLayersStatus === 'ready') ||
+            (causeType === 'dam_release' && floodGridStatus === 'ready')) && (
+          <button
+            onClick={buildResponseImpactReport}
+            title="Compares what this plan actually covers or fixes against everything still at risk"
+            style={{
+              width: '100%', padding: '7px 6px', borderRadius: 9, border: '1px solid #0d9488',
+              background: '#f0fdfa', color: '#0d9488', fontSize: 11, fontWeight: 700, cursor: 'pointer',
+              marginBottom: 10,
+            }}
+          >
+            📊 Response Impact Report
+          </button>
+        )}
+
         {currentMarkers.length === 0 && currentEmbankments.length === 0 && currentNotes.length === 0 && closedRoads.length === 0 && (
-          <div style={{ fontSize: 11.5, color: '#94a3b8' }}>
+          <div style={{ fontSize: 13.5, color: '#DCEFE9' }}>
             Nothing added yet. Pick an action, then click the map.
           </div>
         )}
@@ -5524,26 +9361,31 @@ export default function PlanWorkspace() {
 
         {currentEmbankments.length > 0 && (
           <div style={{ fontSize: 12, color: '#334155', marginBottom: 5 }}>
-            🧱 <b>{currentEmbankments.length}</b> × Build / raise embankment
+            🧱 <b>{currentEmbankments.length}</b> × {(PREVENTION_TOOLS.find(function (t) { return t.key === 'embankment'; }) || {}).label || 'Raise Protective Bank'}
             {currentEmbankments.map(function (e, i) {
               return (
                 <div key={i} style={{ fontSize: 10, marginLeft: 20, marginTop: 4, padding: 6, background: '#f8fafc', borderRadius: 6 }}>
                   <div style={{ color: '#475569', fontWeight: 600 }}>
                     {e.lengthM}m long, {e.heightM}m high, {e.material}
                   </div>
-                  {e.difference ? (
-                    <div style={{ marginTop: 3 }}>
-                      <div style={{ color: '#059669', fontWeight: 700 }}>
-                        ✅ {e.difference.roads_saved} road{e.difference.roads_saved !== 1 ? 's' : ''} saved
+                  {e.difference ? (function () {
+                    var impact = deriveImpact(e.before, e.after);
+                    return (
+                      <div style={{ marginTop: 3 }}>
+                        <div style={{ color: impact.roadsSaved > 0 ? '#059669' : '#94a3b8', fontWeight: 700 }}>
+                          {impact.roadsSaved > 0
+                            ? '✅ ' + impact.roadsSaved + ' road' + (impact.roadsSaved !== 1 ? 's' : '') + ' saved'
+                            : 'No roads affected'}
+                        </div>
+                        <div style={{ color: '#64748b' }}>
+                          {impact.areaSavedM2 > 0 ? impact.areaSavedM2.toLocaleString() + ' m² protected' : 'No area change'}
+                        </div>
+                        <div style={{ color: '#94a3b8', fontSize: 9 }}>
+                          {e.before.flooded_percent}% → {e.after.flooded_percent}% flooded
+                        </div>
                       </div>
-                      <div style={{ color: '#64748b' }}>
-                        {e.difference.area_saved_m2 > 0 ? Math.round(e.difference.area_saved_m2) + ' m² protected' : 'No area change'}
-                      </div>
-                      <div style={{ color: '#94a3b8', fontSize: 9 }}>
-                        {e.before.flooded_percent}% → {e.after.flooded_percent}% flooded
-                      </div>
-                    </div>
-                  ) : (
+                    );
+                  })() : (
                     <div style={{ color: '#94a3b8' }}>Calculating impact...</div>
                   )}
                 </div>
@@ -5552,11 +9394,16 @@ export default function PlanWorkspace() {
           </div>
         )}
 
-        {planType === 'response' && RESPONSE_TOOLS.map(function (t) {
+        {planType === 'response' && (
+          causeType === 'rainfall' ? RAINFALL_RESPONSE_TOOLS
+          : causeType === 'drainage_failure' ? DRAINAGE_FAILURE_RESPONSE_TOOLS
+          : causeType === 'dam_release' ? DAM_RELEASE_RESPONSE_TOOLS
+          : RESPONSE_TOOLS
+        ).map(function (t) {
           const matching = currentMarkers.filter(function (m) { return m.type === t.key; });
           if (matching.length === 0) return null;
           return (
-            <div key={t.key} style={{ fontSize: 12, color: '#334155', marginBottom: 5 }}>
+            <div key={t.key} style={{ fontSize: 12, color: '#F2F8F5', marginBottom: 5 }}>
               {t.emoji} <b>{matching.length}</b> × {t.label}
               {matching.map(function (m, i) {
                 const info = m.info || {};
@@ -5571,18 +9418,14 @@ export default function PlanWorkspace() {
                 } else if (t.key === 'evacuationZone') {
                   lines.push(Math.round(info.radiusM) + 'm radius · ' + info.buildingCount + ' buildings');
                   lines.push(info.maxDepthM > 0 ? 'max depth ' + formatDepth(info.maxDepthM) + ' · ' + info.floodedPercent + '% flooded' : 'no flooding inside this zone');
-                } else if (t.key === 'reliefCamp') {
+                } else if (t.key === 'reliefMedicalPost') {
                   lines.push(info.snappedFacilityName
                     ? 'at ' + info.snappedFacilityName + ' (' + amenityLabel(info.snappedFacilityAmenity) + ')'
                     : 'on open ground');
-                  if (m.params && m.params.capacity) lines.push('capacity ' + m.params.capacity + ' people');
-                  lines.push(floodClearanceText(info.nearestFloodM));
-                } else if (t.key === 'medicalPost') {
-                  if (m.params && m.params.postType) {
-                    const opt = t.formFields[0].options.find(function (o) { return o.value === m.params.postType; });
-                    lines.push(opt ? opt.label : m.params.postType);
-                  }
-                  if (m.params && m.params.capacity) lines.push('capacity ' + m.params.capacity + ' patients');
+                  if (m.params && m.params.shelterCapacity) lines.push('shelter capacity ' + m.params.shelterCapacity + ' people');
+                  if (m.params && m.params.medicalCapacity) lines.push('medical capacity ' + m.params.medicalCapacity + ' patients');
+                  lines.push('evac zone ' + Math.round(info.nearestZoneM) + 'm away');
+                  lines.push('road access ' + Math.round(info.roadDistanceM) + 'm' + (info.roadName ? ' (' + info.roadName + ')' : ''));
                   lines.push(info.nearestHospitalM !== null && info.nearestHospitalM !== undefined
                     ? 'nearest hospital ' + (info.nearestHospitalM >= 1000
                         ? (info.nearestHospitalM / 1000).toFixed(1) + 'km'
@@ -5616,6 +9459,63 @@ export default function PlanWorkspace() {
                       ? 'road access ' + Math.round(info.roadDistanceM) + 'm'
                       : '⚠ no road within ' + Math.round(info.roadDistanceM) + 'm');
                   lines.push(floodClearanceText(info.nearestFloodM));
+                } else if (t.key === 'rainWarning') {
+                  lines.push(Math.round(info.radiusM) + 'm coverage · ' + info.buildingCount + ' buildings');
+                  lines.push('≈ ' + info.estimatedPeople + ' people (rough estimate)');
+                  if (info.snappedFacilityName) lines.push('at ' + info.snappedFacilityName);
+                } else if (t.key === 'rainEvacZone') {
+                  lines.push(Math.round(info.radiusM) + 'm radius · ' + info.buildingCount + ' buildings · ' + info.lowPointCount + ' low points');
+                  lines.push(info.maxRiskClass ? info.maxRiskClass.toUpperCase() + ' drainage risk inside' : 'no risk zone overlap');
+                } else if (t.key === 'rainRoadClosure') {
+                  lines.push((info.lowPointKind === 'underpass' ? 'underpass' : 'road sag') + ', drop ' + info.dropM + 'm');
+                  lines.push(info.hasAlternate ? 'alternate route available' : '⚠ no alternate route found nearby');
+                } else if (t.key === 'rainWaterRescue') {
+                  lines.push(info.zoneClass.toUpperCase() + ' risk zone, pools up to ' + info.zoneMaxSinkM + 'm');
+                  if (m.params && m.params.teamsAvailable) lines.push(m.params.teamsAvailable + ' team' + (m.params.teamsAvailable > 1 ? 's' : ''));
+                } else if (t.key === 'rainMedicalPost') {
+                  if (m.params && m.params.postType) {
+                    const opt = t.formFields[0].options.find(function (o) { return o.value === m.params.postType; });
+                    lines.push(opt ? opt.label : m.params.postType);
+                  }
+                  lines.push('evac zone ' + Math.round(info.nearestZoneM) + 'm away');
+                  lines.push('road access ' + Math.round(info.roadDistanceM) + 'm' + (info.roadName ? ' (' + info.roadName + ')' : ''));
+                } else if (t.key === 'rainReliefCamp') {
+                  lines.push(info.snappedFacilityName
+                    ? 'at ' + info.snappedFacilityName + ' (' + amenityLabel(info.snappedFacilityAmenity) + ')'
+                    : 'on open ground');
+                  if (m.params && m.params.capacity) lines.push('capacity ' + m.params.capacity + ' people');
+                  lines.push('evac zone ' + Math.round(info.nearestZoneM) + 'm away');
+                } else if (t.key === 'drainBlockageClearance') {
+                  lines.push((info.roadName || amenityLabel(info.roadHighwayType)) + ' — ' + String(info.highwayClass).toUpperCase() + ' capacity culvert');
+                  lines.push(formatDepth(info.depthM) + ' backing up — flow mismatch');
+                } else if (t.key === 'drainPumpDeployment') {
+                  lines.push((info.lowPointKind === 'underpass' ? 'underpass' : 'road sag') + ', historic drop ' + info.dropM + 'm');
+                  if (info.currentDepthM > 0) lines.push('currently ' + formatDepth(info.currentDepthM));
+                  if (m.params && m.params.pumpsAvailable) lines.push(m.params.pumpsAvailable + ' pump' + (m.params.pumpsAvailable > 1 ? 's' : ''));
+                } else if (t.key === 'drainSewerOverflow') {
+                  lines.push('☢️ CONTAMINATION RISK — not a normal flood hazard');
+                  lines.push(info.junctionDegree + '-way junction, ' + formatDepth(info.depthM) + ' surfacing');
+                } else if (t.key === 'drainVectorControl') {
+                  lines.push(formatDepth(info.depthM) + ' standing water');
+                  if (m.params && m.params.durationHr) lines.push(m.params.durationHr + 'h standing (' + (m.params.durationHr / 24).toFixed(1) + ' days) — larvicide/spraying crew');
+                } else if (t.key === 'drainBypass') {
+                  lines.push(formatDepth(info.originDepthM) + ' at origin → ' + formatDepth(info.destDepthM) + ' at bypass target');
+                  lines.push(Math.round(info.distanceM) + 'm bypass path');
+                } else if (t.key === 'damWarningPoint') {
+                  lines.push(fmtNum(info.distanceFromDamKm, 1) + 'km from Rawal Dam · ' + formatCountdown(info.arrivalMinutes));
+                  lines.push(fmtNum(info.dischargeCusecs) + ' cusecs');
+                  if (info.snappedFacilityName) lines.push('at ' + info.snappedFacilityName);
+                } else if (t.key === 'damEvacZone') {
+                  lines.push(tierLabel(info.tier) + ' · ' + formatCountdown(info.arrivalMinutes) + ' until the water arrives');
+                  lines.push(fmtNum(info.distanceFromDamKm, 1) + 'km from Rawal Dam');
+                } else if (t.key === 'damCrossingClosure') {
+                  lines.push('⚠️ current/velocity hazard — ' + formatCountdown(info.arrivalMinutes));
+                  lines.push(fmtNum(info.distanceFromDamKm, 1) + 'km from Rawal Dam');
+                } else if (t.key === 'damRallyPoint') {
+                  lines.push(Math.round(info.walkMinutes) + 'min walk from the nullah · wave in ' + formatCountdown(info.arrivalMinutes));
+                  lines.push(Math.round(info.arrivalMinutes - info.walkMinutes) + 'min safety margin');
+                } else if (t.key === 'damReleaseTracking') {
+                  if (m.params && m.params.dischargeCusecs) lines.push(Number(m.params.dischargeCusecs).toLocaleString() + ' cusecs logged');
                 }
 
                 return (
@@ -5631,6 +9531,14 @@ export default function PlanWorkspace() {
                     {lines.map(function (line, li) {
                       return <div key={li} style={{ color: '#64748b' }}>{line}</div>;
                     })}
+                    {info.aiReasoning && (
+                      <div
+                        title={info.aiZone ? 'Zone: ' + info.aiZone : undefined}
+                        style={{ marginTop: 4, paddingTop: 4, borderTop: '1px dashed #3E5C56', color: '#DCEFE9', fontStyle: 'italic', lineHeight: 1.4 }}
+                      >
+                        ✨ {info.aiReasoning}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -5648,7 +9556,7 @@ export default function PlanWorkspace() {
             .map(function (m) { return formatParams(t, m.params); })
             .filter(Boolean);
           return (
-            <div key={t.key} style={{ fontSize: 12, color: '#334155', marginBottom: 5 }}>
+            <div key={t.key} style={{ fontSize: 12, color: '#F2F8F5', marginBottom: 5 }}>
               {t.emoji} <b>{matching.length}</b> × {t.label}
               {segmentNames.length > 0 && (
                 <div style={{ fontSize: 10, color: '#94a3b8', marginLeft: 20 }}>
@@ -5673,7 +9581,7 @@ export default function PlanWorkspace() {
             .map(function (m) { return formatParams(t, m.params); })
             .filter(Boolean);
           return (
-            <div key={t.key} style={{ fontSize: 12, color: '#334155', marginBottom: 5 }}>
+            <div key={t.key} style={{ fontSize: 12, color: '#F2F8F5', marginBottom: 5 }}>
               {t.emoji} <b>{matching.length}</b> × {t.label}
               {paramLines.length > 0 && paramLines.slice(0, 3).map(function (p, i) {
                 return (
@@ -5709,6 +9617,15 @@ export default function PlanWorkspace() {
           );
         })()}
       </div>
+
+      {responseImpactResult && (
+        <ResponseImpactModal
+          scenario={scenario}
+          result={responseImpactResult}
+          onSeeFullReport={function () { setResponseImpactResult(null); handlePrintReport(); }}
+          onClose={function () { setResponseImpactResult(null); }}
+        />
+      )}
 
       {preventionResult && !showBreakdown && (
         <div
@@ -5774,35 +9691,107 @@ export default function PlanWorkspace() {
               </div>
             </div>
 
-            <div style={{
-              background: '#f0fdf4',
-              border: '1px solid #bbf7d0',
-              borderRadius: 12,
-              padding: 12,
-              display: 'flex',
-              gap: 20,
-              justifyContent: 'center',
-              fontSize: 12,
-              marginBottom: 8,
-            }}>
-              <div>
-                <span style={{ color: '#059669', fontWeight: 800 }}>
-                  -{preventionResult.difference.flooded_percent_change}%
-                </span>
-                <span style={{ color: '#64748b', marginLeft: 4 }}>flood area</span>
-              </div>
-              <div>
-                <span style={{ color: '#059669', fontWeight: 800 }}>
-                  {preventionResult.difference.roads_saved}
-                </span>
-                <span style={{ color: '#64748b', marginLeft: 4 }}>roads saved</span>
-              </div>
-              <div>
-                <span style={{ color: '#059669', fontWeight: 800 }}>
-                  {preventionResult.difference.buildings_saved}
-                </span>
-                <span style={{ color: '#64748b', marginLeft: 4 }}>buildings protected</span>
-              </div>
+            {(function () {
+              var impact = deriveImpact(preventionResult.before, preventionResult.after);
+              var goodColor = '#059669';
+              if (!impact.hasMeasurableEffect) {
+                return (
+                  <div style={{
+                    background: '#f8fafc',
+                    border: '1px solid #e2e8f0',
+                    borderRadius: 12,
+                    padding: 12,
+                    textAlign: 'center',
+                    fontSize: 12,
+                    color: '#64748b',
+                    marginBottom: 8,
+                  }}>
+                    Flood extent, roads and buildings are unchanged &mdash; expected at this
+                    scale, since no local measure can lower a whole catchment&apos;s flood stage.
+                  </div>
+                );
+              }
+              var showRoads = impact.roadsSaved > 0;
+              var showBuildings = impact.buildingsSaved > 0;
+
+              return (
+                <div style={{
+                  background: '#f0fdf4',
+                  border: '1px solid #bbf7d0',
+                  borderRadius: 12,
+                  padding: 16,
+                  marginBottom: 8,
+                }}>
+                  {/* Hero metric: area saved is the number this plan should be judged
+                      on at a glance -- flood % is a derived, harder-to-parse figure
+                      shown small underneath instead of competing for attention. */}
+                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 30, fontWeight: 900, color: goodColor, lineHeight: 1 }}>
+                      {impact.areaSavedM2.toLocaleString()} m²
+                    </span>
+                    <span style={{ color: '#64748b', fontSize: 13, fontWeight: 600 }}>area saved</span>
+                  </div>
+                  {/* One supporting line, no more. The local figure is the
+                      meaningful one -- the same two flood masks restricted to
+                      the ground these measures actually raise -- so it is
+                      preferred over the study-area percentage, which is tiny
+                      only because almost none of that area is near a measure. */}
+                  {(function () {
+                    var lfr = preventionResult.after && preventionResult.after.local_flood_reduction;
+                    if (lfr) {
+                      return (
+                        <div style={{ textAlign: 'center', fontSize: 11.5, color: '#475569', marginTop: 7 }}>
+                          <b style={{ color: goodColor }}>{lfr.reduction_percent}%</b> of the flooding on the ground
+                          these measures protect is gone
+                          {' '}({lfr.flooded_percent_before}% &rarr; {lfr.flooded_percent_after}% under water)
+                        </div>
+                      );
+                    }
+                    if (impact.floodedPercentChange > 0) {
+                      return (
+                        <div style={{ textAlign: 'center', fontSize: 10, color: '#94a3b8', marginTop: 3 }}>
+                          {impact.floodedPercentChange}% less flood area
+                        </div>
+                      );
+                    }
+                    return null;
+                  })()}
+
+                  {(showRoads || showBuildings) && (
+                    <div style={{
+                      display: 'flex',
+                      gap: 20,
+                      justifyContent: 'center',
+                      fontSize: 11,
+                      marginTop: 12,
+                      paddingTop: 12,
+                      borderTop: '1px solid #d1fae5',
+                    }}>
+                      {showRoads && (
+                        <div>
+                          <span style={{ color: goodColor, fontWeight: 800 }}>{impact.roadsSaved}</span>
+                          <span style={{ color: '#64748b', marginLeft: 4 }}>roads saved</span>
+                        </div>
+                      )}
+                      {showBuildings && (
+                        <div>
+                          <span style={{ color: goodColor, fontWeight: 800 }}>{impact.buildingsSaved}</span>
+                          <span style={{ color: '#64748b', marginLeft: 4 }}>buildings protected</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div style={{ fontSize: 9, color: '#64748b', marginBottom: 12, padding: '0 4px', display: 'flex', gap: 12, alignItems: 'center' }}>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ width: 9, height: 9, borderRadius: 2, background: '#2563eb', display: 'inline-block' }} /> still flooded
+              </span>
+              <span style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                <span style={{ width: 9, height: 9, borderRadius: 2, background: '#10b981', display: 'inline-block' }} /> protected by this plan
+              </span>
             </div>
 
             {(preventionResult.difference.water_level_saved_m > 0 || preventionResult.difference.volume_stored_m3 > 0) && (
@@ -5821,11 +9810,23 @@ export default function PlanWorkspace() {
               }}>
                 <span style={{ fontSize: 13 }}>💧</span>
                 <div>
-                  <span style={{ fontWeight: 800 }}>Flood load reduced by {preventionResult.difference.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm of water' : 'mm of rain'}</span>
-                  <span style={{ color: '#3b82f6', marginLeft: 6 }}>—</span>
-                  <span style={{ marginLeft: 6 }}>
-                    <span style={{ fontWeight: 700 }}>{Number(preventionResult.difference.volume_stored_m3).toLocaleString()} m³</span> intercepted before it reaches the floodplain
-                  </span>
+                  {preventionResult.difference.water_level_saved_m > 0 ? (
+                    <>
+                      <span style={{ fontWeight: 800 }}>Flood load reduced by {preventionResult.difference.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm of water' : 'mm of rain'}</span>
+                      <span style={{ color: '#3b82f6', marginLeft: 6 }}>—</span>
+                      <span style={{ marginLeft: 6 }}>
+                        <span style={{ fontWeight: 700 }}>{Number(preventionResult.difference.volume_stored_m3).toLocaleString()} m³</span> intercepted before it reaches the floodplain
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <span style={{ fontWeight: 800 }}>{Number(preventionResult.difference.volume_stored_m3).toLocaleString()} m³ intercepted locally</span>
+                      <span style={{ color: '#3b82f6', marginLeft: 6 }}>—</span>
+                      <span style={{ marginLeft: 6 }}>
+                        a single measure can&apos;t lower this river&apos;s overall flood stage, but it protects the ground around it (see green area above)
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -5936,27 +9937,55 @@ export default function PlanWorkspace() {
               </div>
             </div>
 
-            {/* Total effect banner */}
-            <div style={{ display: 'flex', gap: 12, marginBottom: 16 }}>
-              <div style={{ flex: 1, background: 'linear-gradient(135deg, #ecfdf5, #d1fae5)', borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid #a7f3d0' }}>
-                <div style={{ fontSize: 28, fontWeight: 900, color: '#059669', lineHeight: 1 }}>
-                  -{(breakdownResult.total_effect && breakdownResult.total_effect.flooded_percent_change) || 0}%
-                </div>
-                <div style={{ fontSize: 10, color: '#065f46', fontWeight: 700, marginTop: 4 }}>Flood Area Reduction</div>
-              </div>
-              <div style={{ flex: 1, background: 'linear-gradient(135deg, #eff6ff, #dbeafe)', borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid #93c5fd' }}>
-                <div style={{ fontSize: 28, fontWeight: 900, color: '#2563eb', lineHeight: 1 }}>
-                  {(breakdownResult.total_effect && breakdownResult.total_effect.roads_saved) || 0}
-                </div>
-                <div style={{ fontSize: 10, color: '#1e3a8a', fontWeight: 700, marginTop: 4 }}>Roads Protected</div>
-              </div>
-              <div style={{ flex: 1, background: 'linear-gradient(135deg, #fdf4ff, #f3e8ff)', borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid #d8b4fe' }}>
-                <div style={{ fontSize: 28, fontWeight: 900, color: '#7c3aed', lineHeight: 1 }}>
-                  {(breakdownResult.total_effect && breakdownResult.total_effect.buildings_saved) || 0}
-                </div>
-                <div style={{ fontSize: 10, color: '#4c1d95', fontWeight: 700, marginTop: 4 }}>Buildings Protected</div>
-              </div>
-            </div>
+            {/* Total effect banner — every number here is already clamped
+                server-side (max(0, before - after)), so 0 always means
+                "no measurable improvement", never a hidden negative. */}
+            {(function () {
+              var te = breakdownResult.total_effect || {};
+              var flat = { bg: 'linear-gradient(135deg, #f8fafc, #f1f5f9)', border: '#e2e8f0', text: '#94a3b8', label: '#64748b' };
+              var pctStyle = te.flooded_percent_change > 0 ? { bg: 'linear-gradient(135deg, #ecfdf5, #d1fae5)', border: '#a7f3d0', text: '#059669', label: '#065f46' } : flat;
+              var areaStyle = te.area_saved_m2 > 0 ? { bg: 'linear-gradient(135deg, #ecfdf5, #d1fae5)', border: '#a7f3d0', text: '#059669', label: '#065f46' } : flat;
+              var roadsStyle = te.roads_saved > 0 ? { bg: 'linear-gradient(135deg, #eff6ff, #dbeafe)', border: '#93c5fd', text: '#2563eb', label: '#1e3a8a' } : flat;
+              var bldgStyle = te.buildings_saved > 0 ? { bg: 'linear-gradient(135deg, #fdf4ff, #f3e8ff)', border: '#d8b4fe', text: '#7c3aed', label: '#4c1d95' } : flat;
+              var hasEffect = te.flooded_percent_change > 0 || te.area_saved_m2 > 0 || te.roads_saved > 0 || te.buildings_saved > 0;
+              return (
+                <>
+                  <div style={{ display: 'flex', gap: 12, marginBottom: hasEffect ? 16 : 8 }}>
+                    <div style={{ flex: 1, background: pctStyle.bg, borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid ' + pctStyle.border }}>
+                      <div style={{ fontSize: 28, fontWeight: 900, color: pctStyle.text, lineHeight: 1 }}>
+                        {te.flooded_percent_change || 0}%
+                      </div>
+                      <div style={{ fontSize: 10, color: pctStyle.label, fontWeight: 700, marginTop: 4 }}>Flood Area Reduction</div>
+                    </div>
+                    <div style={{ flex: 1, background: areaStyle.bg, borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid ' + areaStyle.border }}>
+                      <div style={{ fontSize: 22, fontWeight: 900, color: areaStyle.text, lineHeight: 1 }}>
+                        {Number(te.area_saved_m2 || 0).toLocaleString()}
+                      </div>
+                      <div style={{ fontSize: 10, color: areaStyle.label, fontWeight: 700, marginTop: 4 }}>m² Area Saved</div>
+                    </div>
+                    <div style={{ flex: 1, background: roadsStyle.bg, borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid ' + roadsStyle.border }}>
+                      <div style={{ fontSize: 28, fontWeight: 900, color: roadsStyle.text, lineHeight: 1 }}>
+                        {te.roads_saved || 0}
+                      </div>
+                      <div style={{ fontSize: 10, color: roadsStyle.label, fontWeight: 700, marginTop: 4 }}>Roads Protected</div>
+                    </div>
+                    <div style={{ flex: 1, background: bldgStyle.bg, borderRadius: 14, padding: '14px 16px', textAlign: 'center', border: '1px solid ' + bldgStyle.border }}>
+                      <div style={{ fontSize: 28, fontWeight: 900, color: bldgStyle.text, lineHeight: 1 }}>
+                        {te.buildings_saved || 0}
+                      </div>
+                      <div style={{ fontSize: 10, color: bldgStyle.label, fontWeight: 700, marginTop: 4 }}>Buildings Protected</div>
+                    </div>
+                  </div>
+                  {!hasEffect && (
+                    <div style={{ fontSize: 11, color: '#64748b', marginBottom: 16, padding: '0 4px' }}>
+                      Basin-wide flood extent, roads and buildings are unchanged &mdash; expected, since no
+                      local measure lowers a whole catchment&apos;s flood stage. See the protection coverage
+                      on the impact report for what this plan does change.
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             {/* Physics impact row */}
             {breakdownResult.total_effect && (breakdownResult.total_effect.water_level_saved_m > 0 || breakdownResult.total_effect.volume_stored_m3 > 0) && (
@@ -5972,9 +10001,13 @@ export default function PlanWorkspace() {
               }}>
                 <div style={{ textAlign: 'center', flex: 1 }}>
                   <div style={{ fontSize: 22, fontWeight: 900, color: '#1d4ed8', lineHeight: 1 }}>
-                    -{breakdownResult.total_effect.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm' : 'mm'}
+                    {breakdownResult.total_effect.water_level_saved_m > 0
+                      ? breakdownResult.total_effect.water_level_saved_m + (scenario.water_level_m >= 1e7 ? ' cm' : ' mm')
+                      : Number(breakdownResult.total_effect.locally_protected_m3 || 0).toLocaleString()}
                   </div>
-                  <div style={{ fontSize: 10, color: '#1e3a8a', fontWeight: 700, marginTop: 4 }}>Water Level Lowered</div>
+                  <div style={{ fontSize: 10, color: '#1e3a8a', fontWeight: 700, marginTop: 4 }}>
+                    {breakdownResult.total_effect.water_level_saved_m > 0 ? 'Flood Load Reduced' : 'm³ Protecting Local Area'}
+                  </div>
                 </div>
                 <div style={{ width: 1, height: 36, background: '#bfdbfe' }} />
                 <div style={{ textAlign: 'center', flex: 1 }}>
@@ -6050,7 +10083,12 @@ export default function PlanWorkspace() {
                         )}
                         {row.volume_stored_m3 > 0 && (
                           <div style={{ fontSize: 9, color: '#2563eb', marginTop: 2 }}>
-                            💧 {Number(row.volume_stored_m3).toLocaleString()} m³ intercepted · -{row.water_level_saved_m} {scenario.water_level_m >= 1e7 ? 'cm of water' : 'mm of rain'}
+                            💧 {Number(row.volume_stored_m3).toLocaleString()} m³ intercepted
+                            {row.water_level_saved_m > 0
+                              ? ' · ' + row.water_level_saved_m + (scenario.water_level_m >= 1e7 ? ' cm less water' : ' mm less rain load')
+                              : row.area_saved_m2 > 0
+                                ? ' · ' + Number(row.area_saved_m2).toLocaleString() + ' m² protected locally'
+                                : ' · protects its immediate surroundings, not the whole river stage'}
                           </div>
                         )}
                       </td>
@@ -6067,8 +10105,8 @@ export default function PlanWorkspace() {
                           {row.honesty_tier}
                         </span>
                       </td>
-                      <td style={{ padding: '8px 4px', textAlign: 'right', fontWeight: 600, color: row.delta_flooded_percent > 0 ? '#059669' : '#94a3b8' }}>
-                        {row.delta_flooded_percent > 0 ? '-' + row.delta_flooded_percent : row.delta_flooded_percent}%
+                      <td style={{ padding: '8px 4px', textAlign: 'right', fontWeight: 600, color: formatFloodPctDelta(row.delta_flooded_percent).color }}>
+                        {formatFloodPctDelta(row.delta_flooded_percent).text}
                       </td>
                       <td style={{ padding: '8px 4px', textAlign: 'right', fontWeight: 600, color: row.roads_saved > 0 ? '#059669' : '#94a3b8' }}>
                         {row.roads_saved > 0 ? row.roads_saved : '—'}
@@ -6084,13 +10122,13 @@ export default function PlanWorkspace() {
                 <tr style={{ borderTop: '2px solid #e2e8f0', fontWeight: 800 }}>
                   <td style={{ padding: '8px 4px', color: '#0f172a' }}>Combined Total</td>
                   <td></td>
-                  <td style={{ padding: '8px 4px', textAlign: 'right', color: '#059669' }}>
-                    -{(breakdownResult.total_effect && breakdownResult.total_effect.flooded_percent_change) || 0}%
+                  <td style={{ padding: '8px 4px', textAlign: 'right', color: formatFloodPctDelta((breakdownResult.total_effect && breakdownResult.total_effect.flooded_percent_change) || 0).color }}>
+                    {formatFloodPctDelta((breakdownResult.total_effect && breakdownResult.total_effect.flooded_percent_change) || 0).text}
                   </td>
-                  <td style={{ padding: '8px 4px', textAlign: 'right', color: '#059669' }}>
+                  <td style={{ padding: '8px 4px', textAlign: 'right', color: (breakdownResult.total_effect && breakdownResult.total_effect.roads_saved) > 0 ? '#059669' : '#94a3b8' }}>
                     {(breakdownResult.total_effect && breakdownResult.total_effect.roads_saved) || 0}
                   </td>
-                  <td style={{ padding: '8px 4px', textAlign: 'right', color: '#059669' }}>
+                  <td style={{ padding: '8px 4px', textAlign: 'right', color: (breakdownResult.total_effect && breakdownResult.total_effect.buildings_saved) > 0 ? '#059669' : '#94a3b8' }}>
                     {(breakdownResult.total_effect && breakdownResult.total_effect.buildings_saved) || 0}
                   </td>
                 </tr>
@@ -6107,7 +10145,149 @@ export default function PlanWorkspace() {
         </div>
       )}
 
-      <div ref={mapContainer} style={{ width: '100%', height: '100%' }} />
+      {/* -----------------------------------------------------------------
+          HUD map frame -- the map is rendered inside this single rounded,
+          inset container rather than bare full-bleed, per the dashboard
+          reference. Every control inside drives a real maplibre method
+          or a real scenario/state value; nothing here is decorative-only
+          data. Existing floating panels (tool sidebar, plan card, alerts,
+          etc.) stay direct children of the outer viewport wrapper, same
+          coordinates as before, so this frame's ~10-16px inset doesn't
+          require moving any of them.
+          ----------------------------------------------------------------- */}
+      <div
+        style={{
+          position: 'absolute',
+          top: 60,
+          left: 10,
+          right: 10,
+          bottom: 10,
+          borderRadius: 20,
+          overflow: 'hidden',
+          background: '#000000',
+          border: '1px solid rgba(199,255,40,0.14)',
+          boxShadow: 'inset 0 0 0 1px rgba(0,0,0,0.4), 0 20px 60px rgba(0,0,0,0.5)',
+        }}
+      >
+        <div ref={mapContainer} style={{ width: '100%', height: '100%' }} />
+
+        {/* Corner bracket accents -- thin lime "[ ]" framing, not a full
+            border, echoing the reference dashboard's HUD styling. */}
+        {[
+          { top: 5, left: 5, borderTop: '2px solid #C7FF28', borderLeft: '2px solid #C7FF28', borderTopLeftRadius: 8 },
+          { top: 5, right: 5, borderTop: '2px solid #C7FF28', borderRight: '2px solid #C7FF28', borderTopRightRadius: 8 },
+          { bottom: 5, left: 5, borderBottom: '2px solid #C7FF28', borderLeft: '2px solid #C7FF28', borderBottomLeftRadius: 8 },
+          { bottom: 5, right: 5, borderBottom: '2px solid #C7FF28', borderRight: '2px solid #C7FF28', borderBottomRightRadius: 8 },
+        ].map(function (corner, i) {
+          return (
+            <div
+              key={i}
+              style={Object.assign({ position: 'absolute', width: 26, height: 26, opacity: 0.85, pointerEvents: 'none', zIndex: 5 }, corner)}
+            />
+          );
+        })}
+
+        {/* Floating control stack, top-right -- inset further than the
+            corner brackets above (20 vs 5) so the bracket still frames
+            it instead of being hidden underneath. */}
+        <div style={{ position: 'absolute', top: 20, right: 20, zIndex: 20, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {[
+            { icon: '+', title: 'Zoom in', onClick: hudZoomIn },
+            { icon: '−', title: 'Zoom out', onClick: hudZoomOut },
+            { icon: '▤', title: floodLayerVisible ? 'Hide flood layer' : 'Show flood layer', onClick: hudToggleFloodLayer, active: floodLayerVisible },
+            { icon: '📍', title: 'Locate me', onClick: hudLocateMe },
+          ].map(function (ctrl, i) {
+            return (
+              <button
+                key={i}
+                title={ctrl.title}
+                onClick={ctrl.onClick}
+                style={{
+                  width: 34, height: 34, borderRadius: 10,
+                  border: '1px solid #3E5C56',
+                  background: ctrl.active === false ? '#0A3D37' : '#0A3D37',
+                  color: ctrl.active === false ? '#DCEFE9' : '#C7FF28',
+                  opacity: ctrl.active === false ? 0.55 : 1,
+                  fontSize: 15, fontWeight: 800, cursor: 'pointer',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  boxShadow: '0 4px 14px rgba(0,0,0,0.4)',
+                }}
+              >
+                {ctrl.icon}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Compass / orientation badge, bottom-left -- reflects the map's
+            REAL bearing (mapBearing, from the maplibre 'rotate' event);
+            clicking resets to north-up via hudResetBearing. */}
+        <button
+          onClick={hudResetBearing}
+          title="Reset to north"
+          style={{
+            position: 'absolute', bottom: 20, left: 20, zIndex: 20,
+            width: 40, height: 40, borderRadius: '50%',
+            background: '#0A3D37', border: '1px solid #3E5C56',
+            cursor: 'pointer', boxShadow: '0 4px 14px rgba(0,0,0,0.4)',
+            display: 'flex', alignItems: 'center', justifyContent: 'center',
+          }}
+        >
+          <span
+            style={{
+              display: 'inline-block',
+              transform: 'rotate(' + (-mapBearing) + 'deg)',
+              color: '#C7FF28',
+              fontSize: 16,
+              lineHeight: 1,
+            }}
+          >
+            ▲
+          </span>
+        </button>
+
+        {/* Live simulation metrics, overlaying the map frame's bottom
+            edge -- every value below is the real current scenario output
+            (Backend/main.py's /flood response), not a placeholder. Left
+            offset clears the tool sidebar (viewport left:16, width:290,
+            so its right edge sits at ~306px; this bar's left is relative
+            to the map frame's own left:10 inset, so 312 - 10 = ~302px of
+            clearance plus a real gap) -- not just the bottom-left compass
+            badge, which the old left:68 only accounted for. */}
+        <div
+          style={{
+            position: 'absolute', left: 312, bottom: 14, right: 300, zIndex: 15,
+            display: 'flex', gap: 8, overflowX: 'auto',
+          }}
+        >
+          {[
+            { icon: '💧', label: 'Flood load', value: levelText(scenario.water_level_m) },
+            { icon: '🌊', label: 'Flooded area', value: (scenario.flooded_percent != null ? scenario.flooded_percent : '—') + '%' },
+            { icon: '🏚️', label: 'Buildings at risk', value: scenario.affected_building_count },
+            { icon: '🚧', label: 'Roads flooded', value: scenario.flooded_road_count },
+            { icon: '🏥', label: 'Hospitals at risk', value: hospitalCount },
+          ].map(function (m, i) {
+            return (
+              <div
+                key={i}
+                style={{
+                  flex: '0 0 auto',
+                  display: 'flex', alignItems: 'center', gap: 6,
+                  background: 'rgba(10,61,55,0.92)', border: '1px solid #3E5C56',
+                  borderRadius: 10, padding: '6px 10px',
+                  boxShadow: '0 4px 14px rgba(0,0,0,0.35)',
+                }}
+              >
+                <span style={{ fontSize: 13 }}>{m.icon}</span>
+                <span style={{ display: 'flex', flexDirection: 'column', lineHeight: 1.25 }}>
+                  <span style={{ fontSize: 12, fontWeight: 800, color: '#C7FF28' }}>{m.value}</span>
+                  <span style={{ fontSize: 8.5, color: '#DCEFE9', opacity: 0.7 }}>{m.label}</span>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
     </div>
   );
 }

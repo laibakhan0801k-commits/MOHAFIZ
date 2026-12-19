@@ -133,6 +133,8 @@ export default function FloodMap() {
     studyArea: true,
     floodOverlay: true,
     cutRoads: true,
+    drainageRisk: true,
+    lowPoints: true,
   });
 
   const [causeType, setCauseType] = useState('rainfall');
@@ -147,6 +149,29 @@ export default function FloodMap() {
   const [floodError, setFloodError] = useState(null);
   const [floodResult, setFloodResult] = useState(null);
   const sentParamsRef = useRef(null);
+  // animateFlood below is a plain async loop with no ties to React's
+  // lifecycle — navigating to /plan mid-animation (router.push, not a
+  // page reload) unmounts this component but does NOT stop that loop:
+  // it keeps calling addLayer/setPaintProperty on this now-orphaned map
+  // every ~550ms, throwing ("Cannot add layer ... before non-existing
+  // layer") once an earlier frame has already torn a layer down, and
+  // keeping its WebGL context alive and repainting in the background.
+  // That leftover work was stalling the event loop enough to make clicks
+  // on the /plan page's own (separate) map intermittently get dropped or
+  // misread — this flag lets the loop notice it should stop.
+  const cancelledRef = useRef(false);
+  useEffect(() => {
+    // Reset on every EFFECTIVE mount, not just once at ref-creation time.
+    // React's Strict Mode (dev only) intentionally mounts, cleans up, and
+    // re-mounts every effect once to surface exactly this class of bug --
+    // without this reset, that synthetic cleanup permanently flipped
+    // cancelledRef to true before the component was ever really used,
+    // silently disabling the entire flood animation (including the layers
+    // that draw the flood overlay and cut roads) for the rest of the
+    // page's life.
+    cancelledRef.current = false;
+    return function () { cancelledRef.current = true; };
+  }, []);
 
   useEffect(() => {
     const token = localStorage.getItem('mohafiz_token');
@@ -195,6 +220,16 @@ export default function FloodMap() {
     });
 
     mapRef.current.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+
+    // See the matching comment in PlanWorkspace.js -- maplibre caches this
+    // container's size at creation time and never re-checks it, so any
+    // later resize (scrollbar appearing, window resize, browser zoom)
+    // leaves every click converted through a stale transform until
+    // something else (e.g. zooming) forces a recompute as a side effect.
+    const mapResizeObserver = new ResizeObserver(function () {
+      if (mapRef.current) mapRef.current.resize();
+    });
+    mapResizeObserver.observe(mapContainer.current);
 
     mapRef.current.on('load', async () => {
       try {
@@ -288,6 +323,119 @@ export default function FloodMap() {
             ],
             'fill-extrusion-opacity': 0.4,
           },
+        });
+
+        // ---------------------------------------------------------------
+        // RAINFALL drainage-risk layer. Terrain-derived pockets where
+        // water pools when urban drainage is overwhelmed -- independent
+        // of the nullah, which is the whole point: pluvial flooding is
+        // not fluvial flooding. Built by
+        // Backend/scripts/build_drainage_risk.py.
+        // ---------------------------------------------------------------
+        setStatus('loading drainage risk...');
+        const risk = await (await fetch('/data/drainage_risk.geojson')).json();
+        mapRef.current.addSource('drainage-risk', { type: 'geojson', data: risk });
+        mapRef.current.addLayer({
+          id: 'drainage-risk-fill',
+          type: 'fill',
+          source: 'drainage-risk',
+          paint: {
+            'fill-color': [
+              'match', ['get', 'risk_class'],
+              'severe', '#b91c1c',
+              'high', '#ea580c',
+              'moderate', '#f59e0b',
+              '#f59e0b',
+            ],
+            'fill-opacity': 0.45,
+          },
+        });
+        mapRef.current.addLayer({
+          id: 'drainage-risk-outline',
+          type: 'line',
+          source: 'drainage-risk',
+          paint: {
+            'line-color': [
+              'match', ['get', 'risk_class'],
+              'severe', '#7f1d1d',
+              'high', '#9a3412',
+              'moderate', '#92400e',
+              '#92400e',
+            ],
+            'line-width': 1.2,
+          },
+        });
+
+        mapRef.current.on('click', 'drainage-risk-fill', (e) => {
+          const p = e.features[0].properties;
+          new maplibregl.Popup()
+            .setLngLat(e.lngLat)
+            .setHTML(
+              `<div style="font-family:system-ui;font-size:12px;min-width:190px">
+                 <strong>Drainage-risk zone #${p.zone_id}</strong><br/>
+                 <span style="color:#b91c1c;font-weight:700;text-transform:uppercase">${p.risk_class}</span><br/>
+                 <div style="margin-top:5px;color:#334155">
+                   pools up to <b>${p.max_sink_m}m</b> deep (mean ${p.mean_sink_m}m)<br/>
+                   area <b>${(p.area_m2 / 10000).toFixed(2)} ha</b> · ${p.cells} cells<br/>
+                   nearest drain <b>${p.min_dist_to_drain_m}m</b><br/>
+                   built cover ${(p.impervious_frac * 100).toFixed(0)}%
+                 </div>
+               </div>`
+            )
+            .addTo(mapRef.current);
+        });
+        mapRef.current.on('mouseenter', 'drainage-risk-fill', () => {
+          mapRef.current.getCanvas().style.cursor = 'pointer';
+        });
+        mapRef.current.on('mouseleave', 'drainage-risk-fill', () => {
+          mapRef.current.getCanvas().style.cursor = '';
+        });
+
+        setStatus('loading road low points...');
+        const lowPts = await (await fetch('/data/road_low_points.geojson')).json();
+        mapRef.current.addSource('road-low-points', { type: 'geojson', data: lowPts });
+        // Ordinary terrain sags: real dips, but not grade-separated.
+        mapRef.current.addLayer({
+          id: 'road-low-points-sag',
+          type: 'circle',
+          source: 'road-low-points',
+          filter: ['==', ['get', 'kind'], 'sag'],
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 2.5, 18, 5],
+            'circle-color': '#0891b2',
+            'circle-opacity': 0.55,
+          },
+        });
+        // Underpasses: a road crosses without sharing a junction node.
+        // These are the ones that drown vehicles.
+        mapRef.current.addLayer({
+          id: 'road-low-points-underpass',
+          type: 'circle',
+          source: 'road-low-points',
+          filter: ['==', ['get', 'kind'], 'underpass'],
+          paint: {
+            'circle-radius': ['interpolate', ['linear'], ['zoom'], 12, 5, 18, 11],
+            'circle-color': '#1d4ed8',
+            'circle-stroke-width': 2.5,
+            'circle-stroke-color': '#ffffff',
+          },
+        });
+
+        mapRef.current.on('click', 'road-low-points-underpass', (e) => {
+          const p = e.features[0].properties;
+          new maplibregl.Popup()
+            .setLngLat(e.lngLat)
+            .setHTML(
+              `<div style="font-family:system-ui;font-size:12px">
+                 <strong>Underpass / sag</strong><br/>
+                 <span style="color:#64748b">${p.name || 'unnamed'} · ${p.highway}</span><br/>
+                 <div style="margin-top:4px;color:#334155">
+                   road dips <b>${p.drop_m}m</b> below both approaches<br/>
+                   terrain sink here: <b>${p.sink_depth_m}m</b>
+                 </div>
+               </div>`
+            )
+            .addTo(mapRef.current);
         });
 
         setStatus('loading facilities...');
@@ -405,12 +553,18 @@ export default function FloodMap() {
         setStatus('ERROR: ' + err.message);
       }
     });
+
+    return function () { mapResizeObserver.disconnect(); };
   }, []);
 
   function applyFrame(frame, bounds) {
     nullahFlowsRef.current = frame.nullahs;
     const map = mapRef.current;
-    if (!map) return;
+    // `map.style` is null once the WebGL context is lost, and every Map
+    // method reads through it -- so a bare `!map` check still lets the
+    // calls below throw. The animation runs across awaits, which is
+    // exactly when that can happen.
+    if (!map || !map.style) return;
     const [west, south, east, north] = bounds;
     const coords = [
       [west, north],
@@ -448,7 +602,7 @@ export default function FloodMap() {
 
   function applyFinalRoads(result) {
     const map = mapRef.current;
-    if (!map) return;
+    if (!map || !map.style) return;
 
     if (map.getLayer('flood-cut-roads-layer')) map.removeLayer('flood-cut-roads-layer');
     if (map.getSource('flood-cut-roads')) map.removeSource('flood-cut-roads');
@@ -476,10 +630,27 @@ export default function FloodMap() {
 
   async function animateFlood(data) {
     for (const frame of data.frames) {
+      if (cancelledRef.current) return;
       applyFrame(frame, data.flood_image_bounds);
       await new Promise((r) => setTimeout(r, 550));
     }
+    if (cancelledRef.current) return;
     applyFinalRoads(data);
+  }
+
+  // Rainfall severity is still validated on the backend as a PMD/FFD
+  // 24-hour accumulation BAND (see flood_engine.rainfall_band_severity),
+  // not a live intensity feed -- that discrete-band model is what the
+  // Response Plan's rainfall actions gate on. The intensity + duration
+  // sliders are the familiar input; their total is bucketed into the
+  // same five PMD bands right here before the request is sent, so
+  // nothing downstream changes.
+  function rainfallTotalToBand(totalMm) {
+    if (totalMm <= 10) return 'light';
+    if (totalMm <= 30) return 'moderate';
+    if (totalMm <= 70) return 'heavy';
+    if (totalMm <= 150) return 'very_heavy';
+    return 'extremely_heavy';
   }
 
   async function runFloodScenario() {
@@ -501,9 +672,15 @@ export default function FloodMap() {
           }
         });
       }
-      const sentParams = causeType === 'drainage_failure'
-        ? { ...clampedParams, drainage_capacity_pct: 100 - clampedParams.drainage_capacity_pct }
-        : clampedParams;
+      let sentParams = clampedParams;
+      if (causeType === 'drainage_failure') {
+        sentParams = { ...clampedParams, drainage_capacity_pct: 100 - clampedParams.drainage_capacity_pct };
+      } else if (causeType === 'rainfall') {
+        // The model runs on intensity and duration; the band is for the
+        // response-plan rules, which gate their actions on PMD bands.
+        const totalMm = clampedParams.intensity_mm_per_hr * clampedParams.duration_hr;
+        sentParams = { ...clampedParams, band: rainfallTotalToBand(totalMm) };
+      }
       const res = await fetch(`${API_URL}/flood`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -572,6 +749,12 @@ export default function FloodMap() {
       setVis('flood-overlay-layer', next);
     } else if (key === 'cutRoads') {
       setVis('flood-cut-roads-layer', next);
+    } else if (key === 'drainageRisk') {
+      setVis('drainage-risk-fill', next);
+      setVis('drainage-risk-outline', next);
+    } else if (key === 'lowPoints') {
+      setVis('road-low-points-sag', next);
+      setVis('road-low-points-underpass', next);
     }
   }
 
@@ -596,7 +779,12 @@ export default function FloodMap() {
   }
 
   const LAYER_LIST = [
-    { key: 'studyArea', label: 'Study area boundary', color: STUDY_COLOR },
+    // Named "modeled area", not "study area": outside this rectangle no
+    // terrain data exists, so the absence of a risk zone there says
+    // nothing at all. Users need to see that edge.
+    { key: 'studyArea', label: 'Modeled area (terrain)', color: STUDY_COLOR },
+    { key: 'drainageRisk', label: 'Drainage-risk zones', color: '#ea580c' },
+    { key: 'lowPoints', label: 'Underpasses / road sags', color: '#1d4ed8' },
     { key: 'hospitals', label: 'Hospitals (42)', color: '#dc2626' },
     { key: 'shelters', label: 'Schools / shelters', color: '#facc15' },
     { key: 'water', label: 'Nullah Leh + water', color: '#0284c7' },
@@ -725,6 +913,21 @@ export default function FloodMap() {
 
       <div style={{ position: 'absolute', top: 10, right: 10, zIndex: 999, display: 'flex', gap: '8px' }}>
         <button
+          onClick={() => router.push('/')}
+          style={{
+            background: 'rgba(0,0,0,0.8)',
+            color: '#E2E8F0',
+            border: '1px solid #475569',
+            borderRadius: '6px',
+            padding: '8px 14px',
+            fontWeight: 600,
+            fontSize: '13px',
+            cursor: 'pointer',
+          }}
+        >
+          ← Home
+        </button>
+        <button
           onClick={viewContextArea}
           style={{
             background: 'rgba(0,0,0,0.8)',
@@ -762,7 +965,8 @@ export default function FloodMap() {
           bottom: 16,
           right: 16,
           zIndex: 999,
-          background: '#ffffff',
+          background: '#0A3D37',
+          border: '1px solid #3E5C56',
           borderRadius: '20px',
           boxShadow: '0 10px 40px rgba(0,0,0,0.35)',
           padding: '18px',
@@ -772,10 +976,10 @@ export default function FloodMap() {
           fontFamily: 'system-ui, sans-serif',
         }}
       >
-        <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginBottom: '2px' }}>
+        <div style={{ fontSize: '16px', fontWeight: 800, color: '#F2F8F5', marginBottom: '2px' }}>
           🌊 Flood Scenario
         </div>
-        <div style={{ fontSize: '12px', color: '#64748b', marginBottom: '14px' }}>
+        <div style={{ fontSize: '12px', color: '#DCEFE9', marginBottom: '14px' }}>
           Pick a cause, set the numbers, run the simulation
         </div>
 
@@ -789,15 +993,15 @@ export default function FloodMap() {
                 style={{
                   padding: '10px 8px',
                   borderRadius: '14px',
-                  border: active ? `2px solid ${cause.color}` : '2px solid #e2e8f0',
-                  background: active ? cause.colorLight : '#f8fafc',
+                  border: active ? `2px solid ${cause.color}` : '2px solid #3E5C56',
+                  background: active ? cause.colorLight : '#062D29',
                   cursor: 'pointer',
                   textAlign: 'center',
                   transition: 'all 0.15s',
                 }}
               >
                 <div style={{ fontSize: '22px', marginBottom: '2px' }}>{cause.emoji}</div>
-                <div style={{ fontSize: '11px', fontWeight: 700, color: active ? cause.color : '#475569' }}>
+                <div style={{ fontSize: '11px', fontWeight: 700, color: active ? cause.color : '#DCEFE9' }}>
                   {cause.label}
                 </div>
               </button>
@@ -812,7 +1016,7 @@ export default function FloodMap() {
             </div>
           )}
           {activeCause.fields.map((field) => field.options ? (
-            <label key={field.key} style={{ display: 'block', marginBottom: '10px', fontSize: '12px', fontWeight: 600, color: '#334155' }}>
+            <label key={field.key} style={{ display: 'block', marginBottom: '10px', fontSize: '12px', fontWeight: 600, color: '#F2F8F5' }}>
               {field.label}
               <select
                 value={causeParams[causeType][field.key]}
@@ -830,7 +1034,7 @@ export default function FloodMap() {
                   justifyContent: 'space-between',
                   fontSize: '12px',
                   fontWeight: 600,
-                  color: '#334155',
+                  color: '#F2F8F5',
                   marginBottom: '4px',
                 }}
               >
@@ -849,7 +1053,7 @@ export default function FloodMap() {
                 style={{ width: '100%', accentColor: activeCause.color, cursor: 'pointer' }}
               />
               {field.helperText && (
-                <div style={{ fontSize: '11px', color: '#64748b', marginTop: '2px' }}>
+                <div style={{ fontSize: '11px', color: '#DCEFE9', marginTop: '2px' }}>
                   {field.helperText(causeParams[causeType][field.key])}
                 </div>
               )}
@@ -865,12 +1069,12 @@ export default function FloodMap() {
             padding: '12px',
             borderRadius: '14px',
             border: 'none',
-            background: floodLoading ? '#94a3b8' : `linear-gradient(135deg, ${activeCause.color}, ${activeCause.color}cc)`,
-            color: 'white',
+            background: floodLoading ? '#3E5C56' : '#C7FF28',
+            color: floodLoading ? '#DCEFE9' : '#062D29',
             fontWeight: 800,
             fontSize: '14px',
             cursor: floodLoading ? 'default' : 'pointer',
-            boxShadow: floodLoading ? 'none' : `0 6px 16px ${activeCause.color}55`,
+            boxShadow: floodLoading ? 'none' : '0 6px 16px rgba(199,255,40,0.35)',
           }}
         >
           {floodLoading ? '🌊 Water rising...' : '▶ Run Flood Simulation'}
@@ -915,7 +1119,9 @@ export default function FloodMap() {
               <div style={{ fontSize: '20px', fontWeight: 800, color: '#ca8a04' }}>
                 {floodResult.severity}
               </div>
-              <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>storm severity / 100</div>
+              <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>
+                {floodResult.rainfall_band ? floodResult.rainfall_band.label + ' rain · severity / 100' : 'severity / 100'}
+              </div>
             </div>
           </div>
         )}
@@ -960,15 +1166,15 @@ export default function FloodMap() {
               padding: '12px',
               borderRadius: '14px',
               border: 'none',
-              background: 'linear-gradient(135deg, #dc2626, #b91c1c)',
-              color: 'white',
+              background: '#D8C3A5',
+              color: '#062D29',
               fontWeight: 800,
               fontSize: '14px',
               cursor: 'pointer',
-              boxShadow: '0 6px 16px #dc262655',
+              boxShadow: '0 6px 16px rgba(216,195,165,0.35)',
             }}
           >
-            🗺️ Open Response Plan →
+            Open Plan
           </button>
         )}
         <div
@@ -978,19 +1184,19 @@ export default function FloodMap() {
             alignItems: 'center',
             justifyContent: 'space-between',
             fontSize: '10px',
-            color: '#94a3b8',
+            color: '#DCEFE9',
           }}
         >
           <span>{user?.email ? `signed in as ${user.email}` : 'not signed in'}</span>
           <button
             onClick={handleLogout}
             style={{
-              border: '1px solid #e2e8f0',
+              border: '1px solid #3E5C56',
               borderRadius: '6px',
               padding: '3px 8px',
               fontSize: '10px',
               fontWeight: 600,
-              color: '#64748b',
+              color: '#F2F8F5',
               background: 'transparent',
               cursor: 'pointer',
             }}

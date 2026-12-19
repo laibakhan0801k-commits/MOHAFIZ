@@ -133,6 +133,110 @@ def severity_to_water_level(severity: float) -> float:
     return round(105 + 1.55 * severity, 1)
 
 
+# ---------------------------------------------------------------------
+# PMD / FFD 24-hour rainfall accumulation bands.
+#
+# Rainfall severity is picked as a BAND, not as an mm/hr feed. These are
+# the bands Pakistan Meteorological Department actually forecasts and
+# warns on, so a planner selects the same thing they would be told.
+#
+# plan_mm is the accumulation the model plans for within each band: the
+# TOP of the band, because a plan built for the bottom of a band fails
+# for every event in the upper part of it. The open-ended top band has no
+# upper bound, so 200mm is used -- a stated assumption, not a measurement.
+# ---------------------------------------------------------------------
+PMD_RAINFALL_BANDS = {
+    "light": {
+        "label": "Light",
+        "range_label": "\u2264 10mm / 24hr",
+        "min_mm": 0.0,
+        "max_mm": 10.0,
+        "plan_mm": 10.0,
+        "order": 1,
+    },
+    "moderate": {
+        "label": "Moderate",
+        "range_label": "10.1 \u2013 30mm / 24hr",
+        "min_mm": 10.1,
+        "max_mm": 30.0,
+        "plan_mm": 30.0,
+        "order": 2,
+    },
+    "heavy": {
+        "label": "Heavy",
+        "range_label": "30.1 \u2013 70mm / 24hr",
+        "min_mm": 30.1,
+        "max_mm": 70.0,
+        "plan_mm": 70.0,
+        "order": 3,
+    },
+    "very_heavy": {
+        "label": "Very heavy",
+        "range_label": "70.1 \u2013 150mm / 24hr",
+        "min_mm": 70.1,
+        "max_mm": 150.0,
+        "plan_mm": 150.0,
+        "order": 4,
+    },
+    "extremely_heavy": {
+        "label": "Extremely heavy",
+        "range_label": "> 150mm / 24hr",
+        "min_mm": 150.1,
+        "max_mm": None,
+        "plan_mm": 200.0,
+        "order": 5,
+    },
+}
+
+RAINFALL_BAND_ORDER = ["light", "moderate", "heavy", "very_heavy", "extremely_heavy"]
+
+
+def rainfall_band(band: str):
+    """The PMD band record, or a clear error naming the valid options."""
+    key = (band or "").strip().lower()
+    if key not in PMD_RAINFALL_BANDS:
+        raise ValueError(
+            "Unknown rainfall band '%s'. Expected one of: %s"
+            % (band, ", ".join(RAINFALL_BAND_ORDER))
+        )
+    return PMD_RAINFALL_BANDS[key]
+
+
+def rainfall_band_plan_mm(band: str) -> float:
+    """The 24-hour accumulation this band is planned against."""
+    return rainfall_band(band)["plan_mm"]
+
+
+def rainfall_band_severity(band: str) -> float:
+    """
+    Severity for a PMD band, on the same 0-100 scale every other cause
+    type uses, derived from the band's plan_mm through the SAME
+    calibration as rainfall_severity() below -- so the real-event anchor
+    (the Aug 2026 spell, ~146mm) still means what it did.
+
+    Note that very_heavy and extremely_heavy both saturate the 0-100
+    severity scale, because that scale tops out at the real reference
+    event. They are still different floods: extremely_heavy plans for
+    200mm rather than 150mm, so the volume model puts more water on the
+    ground. Severity is a label; plan_mm is what drives the physics.
+    """
+    return _rainfall_severity_from_total(rainfall_band_plan_mm(band))
+
+
+def _rainfall_severity_from_total(raw_total_mm: float, runoff_coefficient: float = 0.6) -> float:
+    """Shared core so the band path and the legacy intensity path cannot drift."""
+    THRESHOLD_MM = 15
+    REFERENCE_MM = 150
+
+    if raw_total_mm <= THRESHOLD_MM:
+        return 0
+
+    effective_excess = (raw_total_mm - THRESHOLD_MM) * runoff_coefficient
+    max_effective_excess = (REFERENCE_MM - THRESHOLD_MM) * runoff_coefficient
+
+    return min(100, (effective_excess / max_effective_excess) * 100)
+
+
 def rainfall_severity(intensity_mm_per_hr: float, duration_hr: float, runoff_coefficient: float = 0.6) -> float:
     """
     REAL-WORLD CALIBRATION (checked against actual data, not guesses):
@@ -150,18 +254,7 @@ def rainfall_severity(intensity_mm_per_hr: float, duration_hr: float, runoff_coe
     - runoff_coefficient scales how much rain past the threshold
       actually becomes damaging surface flow vs. soaking in.
     """
-    THRESHOLD_MM = 15
-    REFERENCE_MM = 150
-
-    raw_total_mm = intensity_mm_per_hr * duration_hr
-
-    if raw_total_mm <= THRESHOLD_MM:
-        return 0
-
-    effective_excess = (raw_total_mm - THRESHOLD_MM) * runoff_coefficient
-    max_effective_excess = (REFERENCE_MM - THRESHOLD_MM) * runoff_coefficient
-
-    return min(100, (effective_excess / max_effective_excess) * 100)
+    return _rainfall_severity_from_total(intensity_mm_per_hr * duration_hr, runoff_coefficient)
 
 
 # ---------------------------------------------------------------------
@@ -285,6 +378,29 @@ def render_flood_png_base64(flooded_mask):
     encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
     return f"data:image/png;base64,{encoded}"
 
+
+def render_flood_comparison_png_base64(before_mask, after_mask):
+    """
+    The "after" picture for a prevention comparison: still-flooded ground
+    stays the same blue as the before image, but ground that WAS flooded
+    and no longer is gets highlighted green — the real, visible area a
+    plan's actions protected, not just a slightly-smaller blue blob.
+    """
+    height, width = before_mask.shape
+    rgba = np.zeros((height, width, 4), dtype=np.uint8)
+
+    saved = before_mask & ~after_mask
+    still_flooded = after_mask
+
+    rgba[still_flooded] = [37, 99, 235, 170]   # blue — still flooded
+    rgba[saved] = [16, 185, 129, 210]          # green — protected by the plan
+
+    img = Image.fromarray(rgba, mode="RGBA")
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    return f"data:image/png;base64,{encoded}"
+
 def get_flooded_bbox(flooded_mask, min_span_deg=0.01):
     """
     Returns [west, south, east, north] — the tight bounding box around
@@ -390,6 +506,24 @@ def list_affected_facilities(water_level_m: float, limit: int = 25):
 # PREVENTION: terrain-modifying interventions (embankments, etc.)
 # ---------------------------------------------------------------------
 
+# Half a pixel diagonal, in metres. A line-shaped measure narrower than
+# this can fall entirely BETWEEN pixel centres and mark nothing at all:
+# apply_line_raise's default 8m buffer is sub-pixel on this ~26x31m DEM,
+# so a real 180m embankment measured pixels_raised = 0 and changed
+# neither the flood extent nor the building count. Widening the band to
+# the raster's own resolution is not inflating the measure -- it is the
+# minimum width at which a wall that genuinely crosses a cell is
+# represented in that cell at all.
+def _min_line_buffer_m(dem_bounds, shape):
+    import math as _m
+    west, south, east, north = dem_bounds
+    H, W = shape
+    lat_mid = (north + south) / 2
+    px_w = abs(east - west) / max(W, 1) * 111320 * _m.cos(_m.radians(lat_mid))
+    px_h = abs(north - south) / max(H, 1) * 111320
+    return 0.5 * _m.hypot(px_w, px_h)
+
+
 def apply_line_raise(elevation_array, dem_bounds, line_coords, height_m, buffer_m=8):
     """
     Returns a MODIFIED COPY of the elevation array with a real embankment
@@ -403,6 +537,9 @@ def apply_line_raise(elevation_array, dem_bounds, line_coords, height_m, buffer_
     H, W = elevation_array.shape
 
     modified = elevation_array.copy()
+
+    # Never narrower than the raster can represent -- see _min_line_buffer_m.
+    buffer_m = max(buffer_m, _min_line_buffer_m(dem_bounds, elevation_array.shape))
 
     lat_mid = (north + south) / 2
     m_per_deg_lat = 111320
@@ -437,6 +574,28 @@ def apply_line_raise(elevation_array, dem_bounds, line_coords, height_m, buffer_
 
     modified[near_line] += height_m
     return modified
+
+
+def exclude_engineered_footprint(elevation_array, engineered_mask):
+    """
+    A retention pond, a widened/deepened channel, or a restored channel
+    where an encroachment stood is DESIGNED to hold water — that water is
+    the measure working as intended, not flood damage. Without this, the
+    "after" flood extent counts the pond's own water as newly flooded
+    ground, making every structural intervention look like it makes
+    things worse (more roads cut, more area flooded) purely from its own
+    footprint.
+
+    Returns a COPY with engineered cells pushed safely above any real
+    water level, so flood-extent / road / building / depth calculations
+    correctly exclude them from the damage count.
+    """
+    if not engineered_mask.any():
+        return elevation_array
+    out = elevation_array.copy()
+    ceiling = float(np.nanmax(elevation_array)) + 1000.0
+    out[engineered_mask] = ceiling
+    return out
 
 
 def compute_flood_extent_on_array(elevation_array, water_level_m):
@@ -574,6 +733,9 @@ def apply_line_lower(elevation_array, dem_bounds, line_coords, depth_m,
     H, W = elevation_array.shape
     modified = elevation_array.copy()
 
+    # Never narrower than the raster can represent -- see _min_line_buffer_m.
+    buffer_m = max(buffer_m, _min_line_buffer_m(dem_bounds, elevation_array.shape))
+
     lat_mid = (north + south) / 2
     m_per_deg_lat = 111320
     m_per_deg_lon = 111320 * np.cos(np.radians(lat_mid))
@@ -668,6 +830,10 @@ def apply_all_terrain_actions(elevation, dem_bounds, embankments, ponds,
         'pixels_raised': int(np.sum(raise_delta > 0)),
         'pixels_lowered': int(np.sum(lower_delta > 0)),
         'subpixel_actions': subpixel_actions,
+        # Cells deliberately dug for engineered water storage (ponds, a
+        # widened/deepened channel, a restored channel where an
+        # encroachment stood) — see note on engineered_mask below.
+        'engineered_mask': lower_delta > 0,
     }
     return modified, meta
 
@@ -755,8 +921,22 @@ def load_waterways():
 
 
 def get_total_waterway_length_m(waterways_geojson=None):
-    """Real total channel network length in metres, computed from the
-    actual waterway features. Cached after first call."""
+    """Real channel network length in metres, scoped to the DEM/study
+    catchment (get_dem_bounds()) -- the same ~50.3km2 area
+    get_catchment_area_m2() already treats as "the system" for the flood
+    volume itself. waterways.geojson covers a wider area than this DEM
+    (215 features, ~71.9km total, vs ~56km actually inside the study
+    bounds), so measuring a local action's benefit against the FULL file
+    was comparing it to a bigger catchment than the one the flood volume
+    is actually drawn from -- a real 300-500m treatment always looked
+    negligible next to 71.9km, even once correctly summed (see the
+    treated-length fix above this function). A segment counts if its
+    midpoint falls inside the DEM bounds -- an approximation, but the
+    same order-of-approximation the rest of this module already uses
+    (merge_intervals_and_sum, the anchor-point projection, etc.), and it
+    keeps the denominator consistent with the catchment the water itself
+    is modeled over. Cached after first call.
+    """
     cache_key = "_waterway_length_cache"
     if cache_key in globals() and globals()[cache_key] is not None:
         return globals()[cache_key]
@@ -764,6 +944,7 @@ def get_total_waterway_length_m(waterways_geojson=None):
     if waterways_geojson is None:
         waterways_geojson = load_waterways()
 
+    west, south, east, north = get_dem_bounds()
     total_m = 0.0
     lat_mid_rad = _math.radians(33.70)
     cos_lat = _math.cos(lat_mid_rad)
@@ -775,6 +956,9 @@ def get_total_waterway_length_m(waterways_geojson=None):
         for i in range(len(coords) - 1):
             lon1, lat1 = coords[i]
             lon2, lat2 = coords[i + 1]
+            mid_lon, mid_lat = (lon1 + lon2) / 2, (lat1 + lat2) / 2
+            if not (west <= mid_lon <= east and south <= mid_lat <= north):
+                continue
             dx = (lon2 - lon1) * 111320 * cos_lat
             dy = (lat2 - lat1) * 111320
             total_m += _math.sqrt(dx * dx + dy * dy)
@@ -797,6 +981,56 @@ def merge_intervals_and_sum(intervals):
         else:
             merged.append([start, end])
     return sum(end - start for start, end in merged)
+
+
+def _distance_along_waterway_to_point(lon, lat, target_waterway_id, waterways_geojson):
+    """Where along the given waterway feature this specific (lon, lat)
+    actually sits, in metres from the start of the line — i.e. the same
+    thing turf.nearestPointOnLine's "location" gives on the frontend.
+
+    Without this, every action on the same waterway feature (say, 5
+    separate Desilt Nullah clicks along the same mapped channel) had no
+    real position to go on and all got anchored at that channel's exact
+    midpoint (see compute_capacity_gain below) -- 5 actions 100m apart
+    then produced 5 near-identical intervals centered on the same point,
+    which merge_intervals_and_sum correctly merges as one overlapping
+    span. That's the right thing to do for genuinely overlapping
+    treatment, but these clicks weren't overlapping on the ground; they
+    just had no real position to prove it. Returns None if lon/lat are
+    unavailable or the feature isn't found, so callers can fall back to
+    the midpoint rather than crash.
+    """
+    lat_mid_rad = _math.radians(33.70)
+    cos_lat = _math.cos(lat_mid_rad)
+    m_per_deg_lat = 111320
+    m_per_deg_lon = 111320 * cos_lat
+    px, py = lon * m_per_deg_lon, lat * m_per_deg_lat
+
+    for feature in waterways_geojson.get("features", []):
+        fid = feature.get("id") or feature.get("properties", {}).get("id")
+        if fid != target_waterway_id:
+            continue
+        coords = feature["geometry"]["coordinates"]
+        cumulative = 0.0
+        best_dist = None
+        best_along = 0.0
+        for i in range(len(coords) - 1):
+            lon1, lat1 = coords[i]
+            lon2, lat2 = coords[i + 1]
+            x1, y1 = lon1 * m_per_deg_lon, lat1 * m_per_deg_lat
+            x2, y2 = lon2 * m_per_deg_lon, lat2 * m_per_deg_lat
+            dx, dy = x2 - x1, y2 - y1
+            seg_len = _math.sqrt(dx * dx + dy * dy)
+            t = 0.0 if seg_len == 0 else max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / (seg_len * seg_len)))
+            proj_x, proj_y = x1 + t * dx, y1 + t * dy
+            dist = _math.sqrt((px - proj_x) ** 2 + (py - proj_y) ** 2)
+            along = cumulative + t * seg_len
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_along = along
+            cumulative += seg_len
+        return best_along
+    return None
 
 
 def _position_along_waterway(target_waterway_id, waterways_geojson):
@@ -841,6 +1075,8 @@ def compute_capacity_gain(capacity_actions, waterways_geojson=None,
         atype = action.get("type", "")
         params = action.get("params", {})
         wid = action.get("target_waterway_id")
+        a_lon = action.get("lon")
+        a_lat = action.get("lat")
 
         if atype == "greenBuffer":
             area = float(params.get("area", 0) or
@@ -859,9 +1095,25 @@ def compute_capacity_gain(capacity_actions, waterways_geojson=None,
             intervals_by_type.setdefault(atype, []).append((0, length))
         else:
             total_w_len = cumulative[-1]
-            anchor_dist = total_w_len * 0.5
-            start_m = max(0, anchor_dist - length / 2)
-            end_m = min(total_w_len, anchor_dist + length / 2)
+            anchor_dist = None
+            if a_lon is not None and a_lat is not None:
+                anchor_dist = _distance_along_waterway_to_point(a_lon, a_lat, wid, waterways_geojson)
+            if anchor_dist is None:
+                # No click position to go on (older payload, or feature
+                # lookup failed) -- midpoint is a neutral fallback, but it's
+                # only ever right by coincidence.
+                anchor_dist = total_w_len * 0.5
+            # Not clamped to [0, total_w_len]. A real channel doesn't end
+            # just because this particular mapped LineString feature does
+            # -- that boundary is a GIS digitizing artifact (wherever OSM
+            # happened to split the way), not a real place water stops.
+            # Clamping here used to silently truncate the requested length
+            # whenever an action's anchor fell within length/2 of either
+            # end of its own feature -- a 100m desilt anchored right at a
+            # feature's start reported as 50m treated, for a reason that
+            # had nothing to do with the desilting itself.
+            start_m = anchor_dist - length / 2
+            end_m = anchor_dist + length / 2
             intervals_by_type.setdefault(atype, []).append((start_m, end_m))
 
     per_type_gain = {}
@@ -909,74 +1161,179 @@ def compute_capacity_gain(capacity_actions, waterways_geojson=None,
     }
 
 
+# Islamabad nullah tributaries (Lai Nadi, smaller nullahs): typically 4-6m
+# wide, 1.2m deep. Nullah Leh main channel is wider (~10m) but most
+# widenChannel placements target the smaller tributaries.
+BASELINE_WIDTH_M = 4.0
+BASELINE_DEPTH_M = 1.2
+ENCROACHMENT_SECTION_LENGTH_M = 50.0
+ENCROACHMENT_WIDTH_GAIN_M = 3.0  # typical encroachment removal restores ~3m width
+
+
+def _pond_volume_m3(p):
+    """Retention pond: stores surface_area × depth m³ of floodwater that
+    would otherwise spread across the floodplain — direct volume
+    interception, it never reaches the main flood zone."""
+    area_m2 = _math.pi * p['radius_m'] ** 2
+    return area_m2 * p['depth_m']
+
+
+def _widen_section_length_m(w):
+    if w.get('line_coords'):
+        coords = w['line_coords']
+        cos_lat = _math.cos(_math.radians(33.70))
+        length = 0.0
+        for i in range(len(coords) - 1):
+            dx = (coords[i + 1][0] - coords[i][0]) * 111320 * cos_lat
+            dy = (coords[i + 1][1] - coords[i][1]) * 111320
+            length += _math.sqrt(dx * dx + dy * dy)
+        if length > 1.0:
+            return length
+    return 50.0
+
+
+def _widen_volume_m3(w):
+    """Channel widening (Manning's conveyance): the original Nullah Leh
+    main channel is ~8-12m wide, 1.5m deep, slope ~0.002 m/m, Manning
+    n≈0.04 (concrete-lined urban nullah). A wider channel holds more
+    water within its banks — the extra volume that fits in the widened
+    section without spilling into the floodplain is
+    (new_width - baseline_width) × channel_depth × section_length."""
+    new_width = w.get('buffer_m', 4) * 2  # buffer_m is half the new width
+    section_length_m = _widen_section_length_m(w)
+    width_gain = max(0.0, new_width - BASELINE_WIDTH_M)
+    return width_gain * BASELINE_DEPTH_M * section_length_m
+
+
+def _encroachment_volume_m3():
+    """Remove encroachment: equivalent to restoring ~3m of channel width
+    over the encroachment footprint, same conveyance physics."""
+    return ENCROACHMENT_WIDTH_GAIN_M * BASELINE_DEPTH_M * ENCROACHMENT_SECTION_LENGTH_M
+
+
 def compute_structural_volume_reduction(ponds, widen_actions, encroachments,
                                         cause_type=None):
     """
-    REAL FLOOD ENGINEERING PHYSICS for structural interventions.
-
-    Retention pond: stores surface_area × depth m³ of floodwater that would
-    otherwise spread across the floodplain. This is direct volume interception
-    — it never reaches the main flood zone.
-
-    Widen/deepen channel (Manning's conveyance):
-    The original Nullah Leh main channel is ~8–12m wide, 1.5m deep, slope
-    ~0.002 m/m, Manning n≈0.04 (concrete-lined urban nullah). Using
-    Q = (A / n) × R^(2/3) × S^(1/2):
-    - A = cross-section area (m²), R = hydraulic radius (m)
-    - Each 50m section widened by new_width has its cross-sectional area
-      increased by (new_width − original_width) × depth_m.
-    - Extra volume conveyed per flood event (assumed 3-hour peak):
-      extra_Q × peak_duration_hr × 3600 s
-    - This represents volume that passes THROUGH rather than backing up
-      into the floodplain.
-
-    Remove encroachment: equivalent to restoring ~3m of channel width over
-    the encroachment footprint, same conveyance physics.
+    REAL FLOOD ENGINEERING PHYSICS for structural interventions — total
+    volume across all placed ponds, widened sections and removed
+    encroachments. See _pond_volume_m3 / _widen_volume_m3 /
+    _encroachment_volume_m3 for the per-action formulas (also used by
+    apply_local_protection to place this volume's benefit correctly).
 
     All causes benefit from structural volume reduction — drained fast or
     stored offline, the total ponding volume in the floodplain is reduced.
     """
     total_volume_m3 = 0.0
+    total_volume_m3 += sum(_pond_volume_m3(p) for p in ponds)
+    total_volume_m3 += sum(_widen_volume_m3(w) for w in widen_actions)
+    total_volume_m3 += len(encroachments) * _encroachment_volume_m3()
+    return total_volume_m3
 
-    # --- Retention ponds: direct storage ---
+
+# ---------------------------------------------------------------------
+# LOCAL PROTECTION — all cause types
+# ---------------------------------------------------------------------
+def _distance_m_from_point(elevation_array, dem_bounds, center_lon, center_lat):
+    """Real-world distance (metres) of every DEM pixel from a point."""
+    west, south, east, north = dem_bounds
+    lat_mid = (north + south) / 2
+    m_per_deg_lat = 111320
+    m_per_deg_lon = 111320 * np.cos(np.radians(lat_mid))
+    pixel_lon, pixel_lat = _pixel_lonlat_grid(elevation_array, dem_bounds)
+    dx = (pixel_lon - center_lon) * m_per_deg_lon
+    dy = (pixel_lat - center_lat) * m_per_deg_lat
+    return np.sqrt(dx * dx + dy * dy)
+
+
+def _distance_m_from_line(elevation_array, dem_bounds, line_coords):
+    """Real-world distance (metres) of every DEM pixel from a polyline."""
+    west, south, east, north = dem_bounds
+    lat_mid = (north + south) / 2
+    m_per_deg_lat = 111320
+    m_per_deg_lon = 111320 * np.cos(np.radians(lat_mid))
+    pixel_lon, pixel_lat = _pixel_lonlat_grid(elevation_array, dem_bounds)
+    px_m, py_m = pixel_lon * m_per_deg_lon, pixel_lat * m_per_deg_lat
+
+    best = None
+    for i in range(len(line_coords) - 1):
+        lon1, lat1 = line_coords[i]
+        lon2, lat2 = line_coords[i + 1]
+        x1, y1 = lon1 * m_per_deg_lon, lat1 * m_per_deg_lat
+        x2, y2 = lon2 * m_per_deg_lon, lat2 * m_per_deg_lat
+        dx, dy = x2 - x1, y2 - y1
+        seg_len_sq = dx * dx + dy * dy
+        if seg_len_sq == 0:
+            dist = np.sqrt((px_m - x1) ** 2 + (py_m - y1) ** 2)
+        else:
+            t = np.clip(((px_m - x1) * dx + (py_m - y1) * dy) / seg_len_sq, 0, 1)
+            closest_x = x1 + t * dx
+            closest_y = y1 + t * dy
+            dist = np.sqrt((px_m - closest_x) ** 2 + (py_m - closest_y) ** 2)
+        best = dist if best is None else np.minimum(best, dist)
+    return best
+
+
+def apply_local_protection(elevation_array, dem_bounds, ponds, widen_actions, encroachments):
+    """
+    LOCAL PROTECTION MODEL — applied for every cause type.
+
+    A retention pond or a widened 50m channel section cannot lower an
+    entire basin's flood stage — river/dam water arrives from far outside
+    this DEM, and even rainfall/drainage-failure runoff is caught across a
+    catchment orders of magnitude bigger than one local measure. What a
+    structural action CAN honestly do is intercept the water that would
+    otherwise reach ITS OWN immediate surroundings before that water adds
+    to local flood depth there. We model that as a raised "effective
+    ground" covering the intervention's real local service area, sized so
+    the total volume it represents matches the actual intercepted volume
+    computed in _pond_volume_m3 / _widen_volume_m3 / _encroachment_volume_m3
+    — the same physics, just spent locally instead of diluted across the
+    whole study area (which is what made every structural action look
+    like it did nothing, regardless of cause type).
+
+    Returns a per-pixel metres-of-protection array, meant to be ADDED to
+    the modified elevation array before computing the "after" flood extent
+    — identical in spirit to how an embankment's raised terrain already
+    works, just sized from volume instead of a fixed height.
+    """
+    protection = np.zeros_like(elevation_array)
+
+    # Base local service radius: matches the placement rules the frontend
+    # already enforces for these tools (ponds sit 10-100m from the nullah,
+    # encroachment removals within 15m of it) — these are neighbourhood-
+    # block-scale interventions, not city-scale ones.
+    BASE_RADIUS_M = 40.0
+
     for p in ponds:
-        area_m2 = _math.pi * p['radius_m'] ** 2
-        depth = p['depth_m']
-        stored_m3 = area_m2 * depth
-        total_volume_m3 += stored_m3
-
-    # --- Channel widening: extra in-channel storage before overtopping ---
-    # A wider channel holds more water within its banks. The extra volume that
-    # fits in the widened section without spilling into the floodplain is:
-    #   (new_width - baseline_width) × channel_depth × section_length
-    # Islamabad nullah tributaries (Lai Nadi, smaller nullahs): typically 4-6m
-    # wide, 1.2m deep. Nullah Leh main channel is wider (~10m) but most
-    # widenChannel placements target the smaller tributaries.
-    BASELINE_WIDTH_M = 4.0
-    BASELINE_DEPTH_M = 1.2
+        stored_m3 = _pond_volume_m3(p)
+        if stored_m3 <= 0:
+            continue
+        # Bigger ponds earn a bigger service radius (a real reservoir
+        # protects more ground than a small detention pond), but even the
+        # smallest pond gets the same base neighbourhood radius.
+        influence_radius_m = max(BASE_RADIUS_M, 2.5 * p['radius_m'])
+        zone_area_m2 = _math.pi * influence_radius_m ** 2
+        depth_reduction_m = stored_m3 / zone_area_m2
+        dist = _distance_m_from_point(elevation_array, dem_bounds, p['lon'], p['lat'])
+        np.maximum(protection, np.where(dist <= influence_radius_m, depth_reduction_m, 0.0), out=protection)
 
     for w in widen_actions:
-        new_width = w.get('buffer_m', 4) * 2  # buffer_m is half the new width
-        section_length_m = 50.0
-        if w.get('line_coords'):
-            coords = w['line_coords']
-            cos_lat = _math.cos(_math.radians(33.70))
-            length = 0.0
-            for i in range(len(coords) - 1):
-                dx = (coords[i + 1][0] - coords[i][0]) * 111320 * cos_lat
-                dy = (coords[i + 1][1] - coords[i][1]) * 111320
-                length += _math.sqrt(dx * dx + dy * dy)
-            if length > 1.0:
-                section_length_m = length
+        extra_vol = _widen_volume_m3(w)
+        if extra_vol <= 0 or not w.get('line_coords'):
+            continue
+        section_length_m = _widen_section_length_m(w)
+        influence_buffer_m = BASE_RADIUS_M  # floodplain directly served by this reach
+        zone_area_m2 = 2 * influence_buffer_m * section_length_m
+        depth_reduction_m = extra_vol / zone_area_m2
+        dist = _distance_m_from_line(elevation_array, dem_bounds, w['line_coords'])
+        np.maximum(protection, np.where(dist <= influence_buffer_m, depth_reduction_m, 0.0), out=protection)
 
-        width_gain = max(0.0, new_width - BASELINE_WIDTH_M)
-        extra_vol = width_gain * BASELINE_DEPTH_M * section_length_m
-        total_volume_m3 += extra_vol
-
-    # --- Remove encroachment: restores ~3m of channel width over ~50m section ---
     for r in encroachments:
-        restored_gain = 3.0  # typical encroachment removal restores ~3m width
-        extra_vol = restored_gain * BASELINE_DEPTH_M * 50.0
-        total_volume_m3 += extra_vol
+        extra_vol = _encroachment_volume_m3()
+        influence_radius_m = BASE_RADIUS_M
+        zone_area_m2 = _math.pi * influence_radius_m ** 2
+        depth_reduction_m = extra_vol / zone_area_m2
+        dist = _distance_m_from_point(elevation_array, dem_bounds, r['lon'], r['lat'])
+        np.maximum(protection, np.where(dist <= influence_radius_m, depth_reduction_m, 0.0), out=protection)
 
-    return total_volume_m3
+    return protection

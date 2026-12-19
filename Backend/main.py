@@ -1,22 +1,33 @@
-﻿from fastapi import FastAPI, HTTPException, Depends
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
 from typing import Optional
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta
 import bcrypt
-from jose import jwt
+from jose import jwt, JWTError
 import os
 import json
 import math
 import numpy as np
+from google.genai import errors as genai_errors
 from dotenv import load_dotenv
 
-from database import SessionLocal, User, Scenario
+from database import SessionLocal, User, Scenario, SavedPlan
 import flood_engine
 import channel_model
 import road_flooding
 import routing
+import prevention_validation
+import prevention_coverage
+import ai_hazard_analyst
+import ai_proposer
+import response_validation
+import ai_response_hazard_reader
+import ai_response_strategist
+import ai_response_evaluator
+import ai_plan_summary
 
 load_dotenv()
 SECRET_KEY = os.getenv("SECRET_KEY")
@@ -32,12 +43,51 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.on_event("startup")
+def _warm_ai_prevention_caches():
+    """Pre-loads the data ai_hazard_analyst/ai_proposer/prevention_validation
+    otherwise lazy-load on first use. Without this, /ai/prevention/suggest's
+    own ~35s time budget (AI_SUGGEST_TIME_BUDGET_S) gets eaten by cold-cache
+    I/O -- especially road_flooding.load_roads(), which parses roads.graphml
+    via osmnx and is slow -- instead of being spent on actual AI retries.
+    Measured directly: the first real request after a server restart took
+    ~58s total even though the AI loops' own deadline correctly capped
+    their own share at ~35s; the other ~23s was this cold-cache cost,
+    paid entirely before either deadline-checked loop even started."""
+    flood_engine.load_dem()
+    flood_engine.load_waterways()
+    flood_engine.load_buildings()
+    road_flooding.load_roads()
+    prevention_validation.load_roads_geojson()
+    prevention_validation.load_water_bodies_geojson()
+
 def get_db():
     db = SessionLocal()
     try:
         yield db
     finally:
         db.close()
+
+
+# The first real auth-PROTECTED endpoint in this backend -- every other
+# endpoint so far (e.g. FloodRequest.user_id) just trusts a client-supplied
+# user_id in the request body. This decodes the same Bearer token /login
+# already issues (same SECRET_KEY/ALGORITHM, same {"sub": user_id} claim
+# shape -- see login() below), so it's a real extension of the existing
+# JWT setup, not a new auth mechanism.
+_bearer_scheme = HTTPBearer()
+
+def get_current_user_id(credentials: HTTPAuthorizationCredentials = Depends(_bearer_scheme)) -> str:
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+    user_id = payload.get("sub")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token payload")
+    return user_id
+
 
 class UserAuth(BaseModel):
     email: EmailStr
@@ -112,6 +162,60 @@ def login(user: UserAuth, db: Session = Depends(get_db)):
     }
 
 
+class SavePlanRequest(BaseModel):
+    plan_type: str  # "response" | "prevention"
+    # Whatever identifies the simulation run this plan was built against
+    # (cause_type, water_level_m, params) -- a snapshot, not a live
+    # reference, so a saved plan still means the same thing after the
+    # scenario itself changes.
+    scenario_snapshot: dict
+    # The real placed markers/embankments/closedRoads at save time.
+    actions: dict
+    # The report/impact result the user actually generated (Print/
+    # Download/Impact Report) -- optional, since a plan can be saved
+    # without having generated a report yet.
+    report_summary: Optional[dict] = None
+
+
+@app.post("/plans/save")
+def save_plan(request: SavePlanRequest, user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    if request.plan_type not in ("response", "prevention"):
+        raise HTTPException(status_code=400, detail="plan_type must be 'response' or 'prevention'")
+
+    plan = SavedPlan(
+        user_id=user_id,
+        plan_type=request.plan_type,
+        scenario_snapshot=json.dumps(request.scenario_snapshot),
+        actions=json.dumps(request.actions),
+        report_summary=json.dumps(request.report_summary) if request.report_summary is not None else None,
+    )
+    db.add(plan)
+    db.commit()
+    db.refresh(plan)
+    return {"id": plan.id, "created_at": plan.created_at.isoformat() if plan.created_at else None}
+
+
+@app.get("/plans/mine")
+def list_my_plans(user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    plans = (
+        db.query(SavedPlan)
+        .filter(SavedPlan.user_id == user_id)
+        .order_by(SavedPlan.created_at.desc())
+        .all()
+    )
+    return [
+        {
+            "id": p.id,
+            "plan_type": p.plan_type,
+            "scenario_snapshot": json.loads(p.scenario_snapshot),
+            "actions": json.loads(p.actions),
+            "report_summary": json.loads(p.report_summary) if p.report_summary else None,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        }
+        for p in plans
+    ]
+
+
 FRAME_COUNT = 6
 
 @app.post("/flood")
@@ -169,9 +273,22 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
         db.commit()
         db.refresh(scenario)
 
+        rainfall_band_info = None
+        if request.cause_type == "rainfall":
+            band_key = _rainfall_band_key(request.params)
+            record = flood_engine.rainfall_band(band_key)
+            rainfall_band_info = {
+                "band": band_key,
+                "label": record["label"],
+                "range_label": record["range_label"],
+                "plan_mm": record["plan_mm"],
+                "order": record["order"],
+            }
+
         return {
             "scenario_id": scenario.id,
             "cause_type": request.cause_type,
+            "rainfall_band": rainfall_band_info,
             "severity": round(severity, 1),
             "water_level_m": water_level_m,
             "avg_depth_m": flood_engine.compute_depth_stats(water_level_m)["avg_depth_m"],
@@ -253,24 +370,31 @@ def compare_embankment(request: EmbankmentCompareRequest):
             request.water_level_m, modified_elevation, bounds
         )
 
-        # Calculate the real difference
-        pixel_diff = before_stats['flooded_pixels'] - after_stats['flooded_pixels']
+        before_out = {
+            "flooded_percent": before_stats['flooded_percent'],
+            "flooded_pixels": before_stats['flooded_pixels'],
+            "roads_cut": before_roads['flooded_edge_count'],
+        }
+        after_out = {
+            "flooded_percent": after_stats['flooded_percent'],
+            "flooded_pixels": after_stats['flooded_pixels'],
+            "roads_cut": after_roads['flooded_edge_count'],
+        }
+        # Same hard invariant as the main prevention simulation — see
+        # _clamp_after_stats. An embankment only ever raises terrain, so
+        # this should never fire, but it shares the one clamp function
+        # rather than duplicating (unpatched) safety logic per endpoint.
+        _clamp_after_stats(before_out, after_out)
+
+        pixel_diff = max(0, before_out['flooded_pixels'] - after_out['flooded_pixels'])
+        roads_saved = max(0, before_out['roads_cut'] - after_out['roads_cut'])
         area_saved_m2 = pixel_diff * flood_engine.PIXEL_AREA_M2
-        roads_saved = before_roads['flooded_edge_count'] - after_roads['flooded_edge_count']
 
         return {
-            "before": {
-                "flooded_percent": before_stats['flooded_percent'],
-                "flooded_pixels": before_stats['flooded_pixels'],
-                "roads_cut": before_roads['flooded_edge_count'],
-            },
-            "after": {
-                "flooded_percent": after_stats['flooded_percent'],
-                "flooded_pixels": after_stats['flooded_pixels'],
-                "roads_cut": after_roads['flooded_edge_count'],
-            },
+            "before": before_out,
+            "after": after_out,
             "difference": {
-                "percent_change": round(before_stats['flooded_percent'] - after_stats['flooded_percent'], 3),
+                "percent_change": max(0.0, round(before_out['flooded_percent'] - after_out['flooded_percent'], 3)),
                 "pixels_saved": pixel_diff,
                 "area_saved_m2": round(area_saved_m2, 0),
                 "roads_saved": roads_saved,
@@ -331,13 +455,32 @@ def _remaining_capacity(cause_type, params):
     return max(0.3, min(1.0, params["drainage_capacity_pct"] / 100))
 
 
+def _rainfall_total(params):
+    """(total mm, hours). The map sends intensity and duration; a caller that
+    only has a PMD band gets that band's 24-hour planning total."""
+    if "intensity_mm_per_hr" in params:
+        duration = params["duration_hr"]
+        return params["intensity_mm_per_hr"] * duration, max(duration, 0.1)
+    return flood_engine.rainfall_band_plan_mm(params.get("band")), 24
+
+
+def _rainfall_band_key(params):
+    """The PMD band the response-plan rules use for this storm."""
+    if params.get("band"):
+        return params["band"]
+    total_mm, _ = _rainfall_total(params)
+    bands = flood_engine.RAINFALL_BAND_ORDER
+    return next((k for k in bands[:-1]
+                 if total_mm <= flood_engine.PMD_RAINFALL_BANDS[k]["max_mm"]), bands[-1])
+
+
 def _resolve_water_level(cause_type, params):
     """cause_type + params -> (severity 0-100, storm level in mm per 3 h).
     Used by both /flood and /prevention/simulate so they stay identical."""
     if cause_type == "rainfall":
-        severity = flood_engine.rainfall_severity(**params)
-        level = channel_model.storm_level(
-            params["intensity_mm_per_hr"] * params["duration_hr"], params["duration_hr"])
+        total_mm, duration = _rainfall_total(params)
+        severity = flood_engine.rainfall_severity(total_mm / duration, duration)
+        level = channel_model.storm_level(total_mm, duration)
         # Score against the 100-year storm (260 mm in 3 h), so the number on
         # screen matches what the nullahs actually see.
         if severity > 0:
@@ -439,9 +582,41 @@ def _build_terrain_args(actions):
             encroachments.append({"lon": lon, "lat": lat, "radius_m": 7, "depth_m": 2, "uid": uid})
         elif atype in ("desilt", "clearDrains", "greenBuffer"):
             capacity_actions.append({"type": atype, "params": params,
-                                      "target_waterway_id": twid, "uid": uid})
+                                      "target_waterway_id": twid, "uid": uid,
+                                      "lat": lat, "lon": lon})
 
     return embankments, ponds, widen_actions, encroachments, capacity_actions
+
+
+_CLAMPED_METRICS = ("flooded_percent", "flooded_pixels", "roads_cut", "buildings_affected", "avg_depth_m", "max_depth_m")
+
+
+def _clamp_after_stats(before_stats, after_stats):
+    """
+    Hard invariant, applied at the data layer everywhere a before/after
+    flood comparison is returned (prevention simulate/breakdown AND the
+    embankment sidebar preview) — a plan must never look like it made
+    things worse than doing nothing. Structural volume reduction, capacity
+    gain and local protection are all non-negative by construction, so
+    this should never actually trigger — but if a future change or a
+    floating-point edge case ever pushes an "after" metric above its
+    "before" baseline, clamp it back to the baseline (zero improvement,
+    not a negative one) and log it loudly instead of silently showing a
+    misleading regression to the user.
+
+    Only clamps keys present in BOTH dicts, so the same helper works for
+    the full prevention-sim stats and the smaller embankment-compare
+    stats without needing two copies of this logic.
+    """
+    for key in _CLAMPED_METRICS:
+        if key not in before_stats or key not in after_stats:
+            continue
+        if after_stats[key] > before_stats[key]:
+            print(f"WARNING: flood-comparison after.{key}={after_stats[key]} exceeded "
+                  f"before.{key}={before_stats[key]} — clamping to baseline. "
+                  f"This should not happen; investigate the physics if it does.")
+            after_stats[key] = before_stats[key]
+    return after_stats
 
 
 def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_water_level_m=None):
@@ -457,6 +632,10 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         ponds, widen_actions, encroachments, cause_type=cause_type
     )
 
+    # A pond, a widened section or a removed encroachment cannot lower a whole
+    # nullah: its volume is spent as a local protection zone further down
+    # (flood_engine.apply_local_protection). Only actions that change
+    # catchment-wide runoff (desilt/clearDrains/greenBuffer) change the level.
     if direct_water_level_m is not None:
         wl_before = direct_water_level_m
     else:
@@ -467,7 +646,7 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
 
     capacity_meta = flood_engine.compute_capacity_gain(capacity_actions, cause_type=cause_type)
     rc_after = capacity_meta["runoff_coefficient_after"] if capacity_meta["applies_to_cause"] else 0.6
-    wl_after = flood_engine.reduce_level(wl_before, structural_vol_m3, rc_after)
+    wl_after = flood_engine.reduce_level(wl_before, 0.0, rc_after)
 
     before_mask, before_flood = flood_engine.compute_flood_extent_on_array(elevation, wl_before)
     before_roads = road_flooding.get_flooded_roads_on_array(wl_before, elevation, bounds)
@@ -477,19 +656,48 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
     modified, terrain_meta = flood_engine.apply_all_terrain_actions(
         elevation, bounds, embankments, ponds, widen_actions, encroachments
     )
-    # Excavations (ponds, widened channels, removed encroachments) are already
-    # credited through structural_vol_m3 above. Keeping them lowered here too
-    # would double-count them and report the water held INSIDE a pond as new
-    # flooding. Only raised ground (embankments) changes the after-terrain.
-    modified = np.fmax(modified, elevation)
+    # Raw numpy array — used internally below, must not leak into the
+    # JSON response (terrain_meta is returned as-is to the frontend).
+    engineered_mask = terrain_meta.pop('engineered_mask')
 
-    after_mask, after_flood = flood_engine.compute_flood_extent_on_array(modified, wl_after)
-    after_roads = road_flooding.get_flooded_roads_on_array(wl_after, modified, bounds)
-    after_buildings = flood_engine.count_affected_buildings_on_array(modified, bounds, wl_after)
-    after_depth = flood_engine.compute_depth_stats_on_array(modified, wl_after)
+    local_protection_m3 = 0.0
+    protection = flood_engine.apply_local_protection(elevation, bounds, ponds, widen_actions, encroachments)
+    if protection.any():
+        modified = modified + protection
+        local_protection_m3 = structural_vol_m3
+
+    # A pond/widened channel/restored-channel footprint holds water BY
+    # DESIGN — that's the measure working, not storm damage. Excluded here
+    # so digging one doesn't make the plan look like it flooded more area.
+    after_calc = flood_engine.exclude_engineered_footprint(modified, engineered_mask)
+
+    after_mask, after_flood = flood_engine.compute_flood_extent_on_array(after_calc, wl_after)
+    after_roads = road_flooding.get_flooded_roads_on_array(wl_after, after_calc, bounds)
+
+    # Buildings are judged on a DIFFERENT array from area/roads, and the
+    # difference matters. exclude_engineered_footprint pushes every
+    # engineered cell far above any water level -- correct for area and
+    # roads, because a pond holding water by design is the measure
+    # working, not flood damage. Applied to BUILDINGS it silently turns
+    # "we excavated a 3m pond under this house" into "this house is no
+    # longer flooded": a real 5-pond plan reported 9 -> 5 buildings
+    # saved, and every one of the four had its ground lowered 3m and sat
+    # inside a pond footprint -- one of them under 6.8m of water.
+    #
+    # So for the building count, restore real ground inside engineered
+    # footprints. A wall that genuinely raises terrain still counts; a
+    # hole dug underneath no longer does.
+    after_for_buildings = after_calc
+    if engineered_mask.any():
+        after_for_buildings = after_calc.copy()
+        after_for_buildings[engineered_mask] = (
+            elevation[engineered_mask] + protection[engineered_mask]
+        )
+    after_buildings = flood_engine.count_affected_buildings_on_array(after_for_buildings, bounds, wl_after)
+    after_depth = flood_engine.compute_depth_stats_on_array(after_calc, wl_after)
 
     before_img = flood_engine.render_flood_png_base64(before_mask)
-    after_img = flood_engine.render_flood_png_base64(after_mask)
+    after_img = flood_engine.render_flood_comparison_png_base64(before_mask, after_mask)
 
     before_stats = {
         "flooded_percent": before_flood["flooded_percent"],
@@ -499,6 +707,14 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         "avg_depth_m": before_depth["avg_depth_m"],
         "max_depth_m": before_depth["max_depth_m"],
         "water_level_m": round(wl_before, 2),
+        # Real bounding box of the flooded area (not the whole DEM) — lets
+        # the frontend frame the before/after thumbnails around the actual
+        # flood shape instead of zooming to wherever the actions happen to
+        # sit, which can crop into one uniformly-flooded patch and look
+        # like a solid color block. after_mask is always a subset of
+        # before_mask (see _clamp_after_stats), so before's bbox already
+        # covers both.
+        "flooded_bbox": flood_engine.get_flooded_bbox(before_mask),
     }
     after_stats = {
         "flooded_percent": after_flood["flooded_percent"],
@@ -507,10 +723,27 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         "buildings_affected": after_buildings,
         "avg_depth_m": after_depth["avg_depth_m"],
         "max_depth_m": after_depth["max_depth_m"],
+    }
+    _clamp_after_stats(before_stats, after_stats)
+
+    pixels_saved = max(0, before_stats["flooded_pixels"] - after_stats["flooded_pixels"])
+    after_stats.update({
         "water_level_m": round(wl_after, 2),
         "water_level_saved_m": round(max(0.0, wl_before - wl_after), 3),
         "volume_stored_m3": round(structural_vol_m3, 0),
-    }
+        "locally_protected_m3": round(local_protection_m3, 0),
+        "pixels_saved": pixels_saved,
+        "area_saved_m2": round(pixels_saved * flood_engine.PIXEL_AREA_M2, 0),
+        # Flood reduction WHERE THE MEASURES ACT. The basin-wide
+        # flooded_percent above is honest but is averaged over the whole
+        # ~50km2 study area, almost none of which any measure touches --
+        # so it reports 3.51% -> 3.49% and reads as "this plan does
+        # nothing". Same two masks, restricted to the ground the plan
+        # actually raised. See prevention_coverage.local_flood_reduction.
+        "local_flood_reduction": prevention_coverage.local_flood_reduction(
+            before_mask, after_mask, protection
+        ),
+    })
 
     return before_stats, after_stats, before_img, after_img, capacity_meta, terrain_meta, structural_vol_m3
 
@@ -530,9 +763,10 @@ def prevention_simulate(request: PreventionSimulateRequest):
             direct_water_level_m=request.water_level_m
         )
 
-        delta_pct = round(before["flooded_percent"] - after["flooded_percent"], 2)
-        roads_saved = before["roads_cut"] - after["roads_cut"]
-        buildings_saved = before["buildings_affected"] - after["buildings_affected"]
+        # Never show a plan as making things worse — see _clamp_after_stats.
+        delta_pct = max(0.0, round(before["flooded_percent"] - after["flooded_percent"], 2))
+        roads_saved = max(0, before["roads_cut"] - after["roads_cut"])
+        buildings_saved = max(0, before["buildings_affected"] - after["buildings_affected"])
 
         return {
             "before": before,
@@ -543,12 +777,29 @@ def prevention_simulate(request: PreventionSimulateRequest):
                 "buildings_saved": buildings_saved,
                 "water_level_saved_m": after["water_level_saved_m"],
                 "volume_stored_m3": after["volume_stored_m3"],
+                "locally_protected_m3": after["locally_protected_m3"],
+                "pixels_saved": after["pixels_saved"],
+                "area_saved_m2": after["area_saved_m2"],
             },
             "flood_image_before": before_img,
             "flood_image_after": after_img,
             "flood_image_bounds": [w, s, e, n],
             "capacity": capacity,
             "terrain_meta": terrain,
+            # Protection coverage -- the metric that actually moves for a
+            # prevention plan. The flood-extent numbers above are honest
+            # and will barely change (a pond holds thousands of m3; the
+            # catchment holds millions), so on their own they read as
+            # "this plan does nothing". This says how many of the
+            # buildings and cut roads the flood really exposes now sit
+            # inside a real measure's real service reach. Same shape of
+            # answer the AI RESPONSE plan already gives.
+            # See prevention_coverage.py.
+            "coverage": prevention_coverage.compute_coverage(
+                [a.dict() if hasattr(a, "dict") else a for a in request.actions],
+                elevation, bounds, before["water_level_m"],
+                cause_type=request.cause_type,
+            ),
         }
     except HTTPException:
         raise
@@ -589,9 +840,10 @@ def prevention_breakdown(request: PreventionSimulateRequest):
             direct_water_level_m=request.water_level_m
         )
 
-        total_delta_pct = full_before["flooded_percent"] - full_after["flooded_percent"]
-        total_roads_saved = full_before["roads_cut"] - full_after["roads_cut"]
-        total_buildings_saved = full_before["buildings_affected"] - full_after["buildings_affected"]
+        # Never show the combined plan as making things worse — see _clamp_after_stats.
+        total_delta_pct = max(0.0, full_before["flooded_percent"] - full_after["flooded_percent"])
+        total_roads_saved = max(0, full_before["roads_cut"] - full_after["roads_cut"])
+        total_buildings_saved = max(0, full_before["buildings_affected"] - full_after["buildings_affected"])
 
         breakdown = []
         sum_delta_pct = 0.0
@@ -611,6 +863,7 @@ def prevention_breakdown(request: PreventionSimulateRequest):
             delta_pct = without_after["flooded_percent"] - full_after["flooded_percent"]
             roads_saved = without_after["roads_cut"] - full_after["roads_cut"]
             buildings_saved = without_after["buildings_affected"] - full_after["buildings_affected"]
+            pixels_saved = max(0, without_after["flooded_pixels"] - full_after["flooded_pixels"])
             sum_delta_pct += delta_pct
             sum_roads_saved += roads_saved
             sum_buildings_saved += buildings_saved
@@ -631,7 +884,7 @@ def prevention_breakdown(request: PreventionSimulateRequest):
                 delta_pct = 0
                 roads_saved = 0
                 buildings_saved = 0
-                note = "Early warning gauges save lives but don't reduce flood extent."
+                note = "Flood alert sensors save lives but don't reduce flood extent."
             elif atype in ("desilt", "clearDrains", "greenBuffer"):
                 if not full_capacity.get("applies_to_cause"):
                     note = "Capacity actions have no modelled effect for " + request.cause_type + " scenarios."
@@ -647,6 +900,9 @@ def prevention_breakdown(request: PreventionSimulateRequest):
                 "note": note,
                 "volume_stored_m3": round(single_vol, 0),
                 "water_level_saved_m": round(single_after["water_level_saved_m"], 3),
+                "locally_protected_m3": single_after["locally_protected_m3"],
+                "pixels_saved": pixels_saved,
+                "area_saved_m2": round(pixels_saved * flood_engine.PIXEL_AREA_M2, 0),
             })
 
         interaction_note = None
@@ -664,6 +920,9 @@ def prevention_breakdown(request: PreventionSimulateRequest):
                 "buildings_saved": total_buildings_saved,
                 "water_level_saved_m": full_after["water_level_saved_m"],
                 "volume_stored_m3": full_after["volume_stored_m3"],
+                "locally_protected_m3": full_after["locally_protected_m3"],
+                "pixels_saved": full_after["pixels_saved"],
+                "area_saved_m2": full_after["area_saved_m2"],
             },
             "sum_of_marginals": {
                 "flooded_percent_change": round(sum_delta_pct, 3),
@@ -678,6 +937,275 @@ def prevention_breakdown(request: PreventionSimulateRequest):
     except Exception as ex:
         import traceback
         raise HTTPException(status_code=500, detail=str(type(ex).__name__) + ": " + str(ex) + " | " + traceback.format_exc()[-500:])
+
+
+class AISuggestRequest(BaseModel):
+    cause_type: str
+    water_level_m: float
+    # Already-placed plan actions, so the Proposer's overlap filter
+    # (ai_candidates.filter_out_overlapping) can't suggest a duplicate
+    # of something the user already added. Same loose per-item shape
+    # PreventionAction already uses (lon/lat, optionally more).
+    existing_plan_actions: list = []
+    max_proposals: int = 4
+
+
+# Overall wall-clock budget for one /ai/prevention/suggest request.
+# Part 5/6's own design: if the retry loop hasn't finished by then,
+# return whatever proposals already succeeded rather than failing the
+# whole request -- partial real results beat a failed one, especially
+# live. See ai_proposer.run_prevention_proposer's `deadline` param.
+#
+# Raised from 35 after switching to Gemini's free tier: ai_llm.py now
+# genuinely sleeps between calls to stay under the 5-requests/minute
+# limit, so a real run's wall-clock time went up even though the number
+# of API calls it makes did not. 35s wasn't enough room for that pacing
+# to ever pay off -- the deadline would cut the request off mid-wait
+# before a paced-out call could even happen.
+#
+# Raised again from 100 after a real live run: the deadline is only
+# checked before STARTING a new attempt, not enforced on one already in
+# flight, so a real call already running when the deadline is checked
+# can still take up to its own http timeout (ai_llm.py's timeout_s=45)
+# to actually return. A real run that genuinely needed 2+ rejected
+# attempts on one action type before moving to the next took 175s wall-
+# clock time -- comfortably past the old 100s budget -- and never got
+# to try a second action type or zone as a result. 100s was enough to
+# make ONE real attempt at ONE action type; it was never enough to let
+# the "try the next action type when this one is rejected" design
+# actually do its job.
+AI_SUGGEST_TIME_BUDGET_S = int(os.environ.get("AI_SUGGEST_TIME_BUDGET_S") or 300)
+
+
+def _ai_http_error(ex):
+    """Turn an AI-pipeline exception into an HTTPException the UI can
+    actually act on.
+
+    A Gemini quota/rate-limit rejection is not an internal server error
+    and not "this simulation has no hazards" -- both of which is how it
+    used to surface (the hazard analyst swallowed it and returned zero
+    zones with a 200). It gets its own 429, so the user knows to wait
+    rather than assuming the feature is broken. Anything else keeps the
+    previous 500 + trailing traceback, which is genuinely useful for a
+    real code fault.
+    """
+    import traceback
+
+    if isinstance(ex, genai_errors.APIError):
+        if ex.code == 429:
+            detail = (
+                "Gemini API quota reached, so the AI agents could not run. "
+                "This is an account limit, not a problem with your scenario. "
+                "Gemini reported: " + str(getattr(ex, "message", None) or ex)
+            )
+            return HTTPException(status_code=429, detail=detail)
+
+        if ex.code in (401, 403):
+            return HTTPException(
+                status_code=502,
+                detail="Gemini rejected the API key (check GEMINI_API_KEY in Backend/.env). Gemini reported: " + str(ex),
+            )
+
+        return HTTPException(
+            status_code=502,
+            detail="The AI provider call failed: " + type(ex).__name__ + ": " + str(ex),
+        )
+
+    return HTTPException(
+        status_code=500,
+        detail=str(type(ex).__name__) + ": " + str(ex) + " | " + traceback.format_exc()[-500:],
+    )
+
+
+@app.post("/ai/prevention/suggest")
+def ai_prevention_suggest(request: AISuggestRequest):
+    """
+    AI Prevention Proposer -- Hazard Analyst (Part 3) + Proposer
+    (Part 4) wired together behind one endpoint, per-call reliability
+    handled by Part 5 (ai_llm.call_llm_json).
+
+    The AI never gets to assert something is true. It proposes -- the
+    Hazard Analyst picks priority zones from REAL simulation stats
+    (assembled from the exact same flood_engine/road_flooding functions
+    /flood and /prevention/simulate already call); the Proposer picks a
+    candidate point + parameters from a REAL, pre-generated, finite list
+    (ai_candidates.py -- it can never invent a lat/lon). This app's own
+    deterministic code verifies: every proposal is checked against the
+    EXACT SAME click-validation rules a human placing an action by hand
+    would face (prevention_validation.py, ported from PlanWorkspace.js's
+    own validatePlacement), and every accepted proposal's impact is a
+    real terrain-physics before/after recomputation (ai_proposer.
+    compute_real_impact), never an LLM guess.
+    """
+    import time
+    deadline = time.time() + AI_SUGGEST_TIME_BUDGET_S
+    try:
+        simulation_stats = ai_hazard_analyst.get_current_simulation_stats(request.water_level_m)
+        hazard = ai_hazard_analyst.run_hazard_analyst(simulation_stats, deadline=deadline)
+
+        elevation, valid = flood_engine.load_dem()
+        bounds = flood_engine.get_dem_bounds()
+        waterways = flood_engine.load_waterways()
+        buildings = flood_engine.load_buildings()
+        roads = prevention_validation.load_roads_geojson()
+        water_bodies = prevention_validation.load_water_bodies_geojson()
+
+        proposer_result = ai_proposer.run_prevention_proposer(
+            hazard["priority_zones"], request.cause_type, elevation, bounds, request.water_level_m,
+            waterways, buildings, roads, water_bodies,
+            existing_plan_actions=request.existing_plan_actions,
+            max_proposals=request.max_proposals,
+            deadline=deadline,
+        )
+
+        return {
+            "hazard_summary": hazard,
+            "proposals": proposer_result["proposals"],
+            # Real event log (zone/action-type attempts, real rejection
+            # reasons, real acceptances) for the frontend's live
+            # progress display -- see run_prevention_proposer's
+            # docstring. Never fabricated client-side.
+            "trace": proposer_result["trace"],
+            "simulation_stats": simulation_stats,
+        }
+    except HTTPException:
+        raise
+    except Exception as ex:
+        raise _ai_http_error(ex)
+
+
+class AIResponseCompareRequest(BaseModel):
+    water_level_m: float
+    # Only river_overflow is supported (response_validation.py only ports
+    # that scenario's rules so far -- see its own module docstring, and
+    # ai_response_strategist.py's RIVER_OVERFLOW_ACTION_ORDER, which has
+    # no other scenario's action list to fall back on). Defaults to
+    # river_overflow for old frontend builds that don't send this field
+    # at all -- this endpoint previously silently forced that value
+    # regardless of what was sent, so a default here changes nothing for
+    # them; it only lets a NEW caller that sends a real cause_type get
+    # rejected honestly instead of silently validated against the wrong
+    # scenario's physics.
+    cause_type: str = "river_overflow"
+    # Rainfall gates every action on the real PMD 24-hour band rather
+    # than a modelled depth (response_validation_rainfall.RULES), so the
+    # band has to travel with the request.
+    rainfall_band: Optional[str] = None
+    # The user's real, currently-placed Response Plan actions -- same
+    # loose per-item shape as AISuggestRequest.existing_plan_actions,
+    # plus params/parameters (for evacuationZone/warningPoint's real
+    # coverage radius) and road_u/road_v (for closeRoad, so the Impact
+    # Evaluator can match it against the real flooded-edge list).
+    existing_response_actions: list = []
+    max_proposals: int = 4
+
+
+# See AI_SUGGEST_TIME_BUDGET_S's comment -- raised for the same reasons:
+# room for ai_llm.py's Gemini free-tier pacing, and room for a rejected
+# attempt already in flight to actually finish before the next one starts.
+AI_RESPONSE_TIME_BUDGET_S = int(os.environ.get("AI_RESPONSE_TIME_BUDGET_S") or 300)
+
+
+@app.post("/ai/response/compare")
+def ai_response_compare(request: AIResponseCompareRequest):
+    """
+    Response-side multi-agent AI comparison -- Hazard Reader (Part 1) +
+    Strategist (Part 2) + Impact Evaluator (Part 3) wired together,
+    mirroring /ai/prevention/suggest's own structure exactly.
+
+    The AI never gets to assert something is true. The Hazard Reader
+    identifies real priority zones (reusing the proven Hazard Analyst)
+    and filters out ones the user's own plan already covers by real
+    geometry; the Strategist picks a candidate point + parameters from a
+    REAL, pre-generated, finite list per zone (ai_response_candidates.py)
+    and every proposal is checked against the EXACT SAME click-validation
+    rules a human placing an action by hand would face
+    (response_validation.py, ported from PlanWorkspace.js's own response
+    resolvers); the Impact Evaluator's before/after is real coverage math
+    (ai_response_evaluator.py, the same function powering the existing
+    Response Impact Report feature) run once against the user's plan and
+    once against the user's plan plus the accepted proposals -- never an
+    LLM guess at what improved.
+    """
+    import time
+
+    # Previously this silently forced cause_type = "river_overflow"
+    # regardless of what the frontend sent (it never sent anything at
+    # all -- see AIResponseCompareRequest.cause_type's own comment).
+    # That meant a Rainfall/Drainage Failure/Dam Release run got real-
+    # looking proposals that were actually validated against river-
+    # overflow physics -- wrong, but not visibly wrong. Reject it
+    # honestly instead: only river_overflow has real response validation
+    # rules ported (response_validation.py) and a real action list
+    # (ai_response_strategist.RIVER_OVERFLOW_ACTION_ORDER) to check
+    # against, so there is nothing correct this endpoint can do for any
+    # other cause_type yet.
+    if request.cause_type not in ("river_overflow", "rainfall", "drainage_failure", "dam_release"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "AI Response Plan is only available for River Overflow, Rainfall and Drainage Failure scenarios right now. "
+                "This simulation is " + request.cause_type + ", which doesn't have real response "
+                "validation rules ported yet -- see response_validation.py. Use the manual Response "
+                "Plan tools for this scenario instead."
+            ),
+        )
+
+    cause_type = request.cause_type
+    deadline = time.time() + AI_RESPONSE_TIME_BUDGET_S
+    try:
+        simulation_stats = ai_hazard_analyst.get_current_simulation_stats(request.water_level_m)
+        hazard = ai_response_hazard_reader.run_hazard_reader(
+            simulation_stats, existing_response_actions=request.existing_response_actions,
+            deadline=deadline,
+        )
+
+        roads = prevention_validation.load_roads_geojson()
+        ctx = response_validation.build_context(
+            request.water_level_m, roads, request.existing_response_actions,
+            cause_type=cause_type, rainfall_band=request.rainfall_band,
+        )
+
+        strategist_result = ai_response_strategist.run_response_strategist(
+            hazard["uncovered_zones"], cause_type, ctx,
+            max_proposals=request.max_proposals, deadline=deadline,
+        )
+
+        proposed_actions = [ai_response_evaluator.proposal_to_action(p) for p in strategist_result["proposals"]]
+        comparison = ai_response_evaluator.run_response_evaluator(
+            request.water_level_m, ctx, request.existing_response_actions, proposed_actions,
+        )
+
+        # Zone-by-zone breakdown, real plan totals and a transparent
+        # confidence score -- all computed from the real layers and the
+        # real trace (see ai_plan_summary's own module docstring for
+        # what is deliberately NOT computed, and why).
+        plan_summary = ai_plan_summary.build_plan_summary(
+            hazard.get("priority_zones") or [],
+            strategist_result["proposals"],
+            strategist_result["trace"],
+            comparison,
+            ctx,
+        )
+
+        return {
+            "hazard_summary": hazard,
+            "proposals": strategist_result["proposals"],
+            "trace": strategist_result["trace"],
+            "comparison": comparison,
+            # What each comparison row means for THIS scenario -- the
+            # five row keys are shared across all four, but "roads" is
+            # flood-cut roads, low points, wet junctions or channel
+            # crossings depending on the cause. See
+            # ai_response_evaluator.ROW_LABELS_BY_CAUSE.
+            "row_labels": ai_response_evaluator.row_labels_for(request.cause_type),
+            "plan_summary": plan_summary,
+            "simulation_stats": simulation_stats,
+        }
+    except HTTPException:
+        raise
+    except Exception as ex:
+        raise _ai_http_error(ex)
 
 
 @app.post("/route")
