@@ -409,7 +409,7 @@ export default function FloodMap() {
     if (map.getLayer('buildings-3d')) {
       map.setPaintProperty('buildings-3d', 'fill-extrusion-color', [
         'case',
-        ['<=', ['coalesce', ['get', 'base_elevation_m'], 9999], frame.water_level_m],
+        ['<=', ['coalesce', ['get', 'base_hand_m'], 9999], frame.water_level_m - 0.15],
         '#7f1d1d',
         '#94a3b8',
       ]);

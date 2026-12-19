@@ -35,22 +35,21 @@ def get_flooded_roads(water_level_m: float):
       flooded_edges: list of (u, v, geometry as [[lon,lat], ...]) that are cut
       clear_edges: same shape, for roads still passable
     """
+    import numpy as np
+    import flood_engine
+
     G = load_roads()
-    dem = load_dem_dataset()
+    # Flood logic runs on the HAND terrain (height above nearest drainage),
+    # the same terrain as the flood mask, so roads and map always agree.
+    hand, _ = flood_engine.load_dem()
+    bounds = flood_engine.get_dem_bounds()
 
-    # Sample elevation at every intersection in one batch (fast)
     node_ids = list(G.nodes)
-    coords = [(G.nodes[n]["x"], G.nodes[n]["y"]) for n in node_ids]  # (lon, lat)
-    elevations = [val[0] for val in dem.sample(coords)]
-
-    # DEM nodata pixels come back as large negative numbers (e.g. -32768).
-    # Without this guard they always compare as "below water level" and get
-    # falsely flagged as flooded even at zero severity.
-    NODATA_FLOOR = -1000
-    node_flooded = {
-        node_id: (elev > NODATA_FLOOR and elev <= water_level_m)
-        for node_id, elev in zip(node_ids, elevations)
-    }
+    node_flooded = {}
+    for node_id in node_ids:
+        h = flood_engine.sample_elevation_from_array(
+            hand, bounds, G.nodes[node_id]["x"], G.nodes[node_id]["y"])
+        node_flooded[node_id] = (not np.isnan(h)) and h <= flood_engine.flood_limit(water_level_m)
 
     flooded_edges = []
     clear_edges = []
@@ -104,7 +103,7 @@ def get_flooded_roads_on_array(water_level_m, elevation_array, dem_bounds):
         lon = G.nodes[node_id]["x"]
         lat = G.nodes[node_id]["y"]
         elev = flood_engine.sample_elevation_from_array(elevation_array, dem_bounds, lon, lat)
-        node_flooded[node_id] = (not np.isnan(elev) and elev <= water_level_m)
+        node_flooded[node_id] = (not np.isnan(elev) and elev <= flood_engine.flood_limit(water_level_m))
 
     flooded_edge_count = 0
     clear_edge_count = 0

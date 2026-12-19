@@ -140,7 +140,7 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
             raw_rain_mm = 0
             use_volume_model = False
 
-        start_severity = max(3, severity * 0.15)
+        start_severity = max(3, severity * 0.15) if severity > 0 else 0
         frame_severities = [
             start_severity + (severity - start_severity) * (i / (FRAME_COUNT - 1))
             for i in range(FRAME_COUNT)
@@ -157,7 +157,7 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
             img = flood_engine.render_flood_png_base64(mask)
             frames.append({
                 "severity": round(s, 1),
-                "water_level_m": round(wl, 1),
+                "water_level_m": round(wl, 2),
                 "flooded_percent": stats["flooded_percent"],
                 "flood_image": img,
             })
@@ -497,6 +497,11 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
     modified, terrain_meta = flood_engine.apply_all_terrain_actions(
         elevation, bounds, embankments, ponds, widen_actions, encroachments
     )
+    # Excavations (ponds, widened channels, removed encroachments) are already
+    # credited through structural_vol_m3 above. Keeping them lowered here too
+    # would double-count them and report the water held INSIDE a pond as new
+    # flooding. Only raised ground (embankments) changes the after-terrain.
+    modified = np.fmax(modified, elevation)
 
     after_mask, after_flood = flood_engine.compute_flood_extent_on_array(modified, wl_after)
     after_roads = road_flooding.get_flooded_roads_on_array(wl_after, modified, bounds)
