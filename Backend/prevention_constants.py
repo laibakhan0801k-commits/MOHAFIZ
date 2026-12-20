@@ -153,5 +153,6 @@ CAUSE_TYPE_ACTION_WEIGHTS = {
     "drainage_failure": ["desilt", "clearDrains", "widenChannel", "retentionPond", "warningGauge"],
     "river_overflow": ["embankment", "widenChannel", "removeEncroachment", "retentionPond", "greenBuffer", "warningGauge"],
     "dam_release": ["embankment", "removeEncroachment", "retentionPond", "greenBuffer", "warningGauge"],
-    "rainfall": ["retentionPond", "greenBuffer", "desilt", "clearDrains", "widenChannel"],
+    "rainfall": ["retentionPond", "greenBuffer", "desilt", "clearDrains", "widenChannel",
+                 "embankment", "removeEncroachment"],
 }

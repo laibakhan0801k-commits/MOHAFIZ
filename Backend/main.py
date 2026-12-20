@@ -26,6 +26,8 @@ import prevention_validation
 import prevention_coverage
 import ai_hazard_analyst
 import ai_proposer
+import ai_other_ideas
+import ai_free_plan
 import response_validation
 import ai_response_hazard_reader
 import ai_response_strategist
@@ -99,7 +101,6 @@ class UserAuth(BaseModel):
 class FloodRequest(BaseModel):
     cause_type: str
     params: dict
-    user_id: str
 
 class RouteRequest(BaseModel):
     start_lat: float
@@ -126,6 +127,9 @@ def read_root():
 
 @app.post("/signup")
 def signup(user: UserAuth, db: Session = Depends(get_db)):
+    if len(user.password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+
     existing_user = db.query(User).filter(User.email == user.email).first()
     if existing_user:
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -198,6 +202,16 @@ def save_plan(request: SavePlanRequest, user_id: str = Depends(get_current_user_
     return {"id": plan.id, "created_at": plan.created_at.isoformat() if plan.created_at else None}
 
 
+@app.delete("/plans/{plan_id}")
+def delete_plan(plan_id: str, user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    plan = db.query(SavedPlan).filter(SavedPlan.id == plan_id, SavedPlan.user_id == user_id).first()
+    if plan is None:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    db.delete(plan)
+    db.commit()
+    return {"deleted": plan_id}
+
+
 @app.get("/plans/mine")
 def list_my_plans(user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
     plans = (
@@ -222,7 +236,10 @@ def list_my_plans(user_id: str = Depends(get_current_user_id), db: Session = Dep
 FRAME_COUNT = 6
 
 @app.post("/flood")
-def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
+def run_flood_scenario(request: FloodRequest, user_id: str = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    # A token can outlive its account (e.g. after a database change).
+    if db.query(User).filter(User.id == user_id).first() is None:
+        raise HTTPException(status_code=401, detail="Please log out and log in again")
     try:
         severity, target_level = _resolve_water_level(request.cause_type, request.params)
 
@@ -265,7 +282,7 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
         affected_facilities = flood_engine.list_affected_facilities(water_level_m)
 
         scenario = Scenario(
-            user_id=request.user_id,
+            user_id=user_id,
             cause_type=request.cause_type,
             input_params=json.dumps(request.params),
             severity=severity,
@@ -1109,6 +1126,12 @@ def ai_prevention_suggest(request: AISuggestRequest):
         return {
             "hazard_summary": hazard,
             "proposals": proposer_result["proposals"],
+            "free_plan": ai_free_plan.free_plan(request.cause_type, request.water_level_m, _run_prevention_sim),
+            "other_ideas": ai_other_ideas.suggest_other_ideas(
+                "prevention", request.cause_type, hazard["priority_zones"],
+                [p["action_type"] for p in proposer_result["proposals"]],
+                request.water_level_m, _run_prevention_sim,
+            ),
             # Real event log (zone/action-type attempts, real rejection
             # reasons, real acceptances) for the frontend's live
             # progress display -- see run_prevention_proposer's
@@ -1240,6 +1263,11 @@ def ai_response_compare(request: AIResponseCompareRequest):
         return {
             "hazard_summary": hazard,
             "proposals": strategist_result["proposals"],
+            "other_ideas": ai_other_ideas.suggest_other_ideas(
+                "response", cause_type, hazard.get("priority_zones"),
+                [p["action_type"] for p in strategist_result["proposals"]],
+                request.water_level_m, _run_prevention_sim,
+            ),
             "trace": strategist_result["trace"],
             "comparison": comparison,
             # What each comparison row means for THIS scenario -- the

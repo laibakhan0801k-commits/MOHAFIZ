@@ -119,10 +119,9 @@ export default function Home() {
               <span className="block text-flow">Until it&rsquo;s tested.</span>
             </h1>
             <p className="font-body text-lg mt-6 max-w-md opacity-80">
-              Run real flood scenarios for Islamabad&rsquo;s Nullah Leh /
-              Korang Nullah corridor — Saidpur to Blue Area — draw your
-              response plan, and see the risk change before the water gets
-              there.
+              Run real flood scenarios for the Lai Nullah basin of
+              Islamabad and Rawalpindi, draw your response plan, and see the
+              risk change before the water gets there.
             </p>
             <div className="mt-8 flex flex-wrap items-center gap-x-6 gap-y-3">
               <GetStartedButton label="Start Your Simulation →" />

@@ -1,4 +1,6 @@
 'use client';
+import OtherIdeas from './OtherIdeas';
+import FreePlan from './FreePlan';
 
 // Dark green + lime tokens, matching the site-wide palette in
 // tailwind.config.js exactly (this file uses raw inline styles like the
@@ -342,6 +344,10 @@ export default function PreventionPlanPanel(props) {
                 </div>
               );
             })}
+
+            <FreePlan plan={aiResult.free_plan} T={T} onAdd={onAddProposal} added={addedProposalKeys} />
+
+            <OtherIdeas ideas={aiResult.other_ideas} T={T} onAdd={onAddProposal} added={addedProposalKeys} />
 
             {proposals.length > 0 && (
               <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>

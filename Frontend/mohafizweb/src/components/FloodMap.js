@@ -708,11 +708,13 @@ export default function FloodMap() {
       }
       const res = await fetch(`${API_URL}/flood`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${localStorage.getItem('mohafiz_token')}`,
+        },
         body: JSON.stringify({
           cause_type: causeType,
           params: sentParams,
-          user_id: user?.id,
         }),
       });
       const data = await res.json();

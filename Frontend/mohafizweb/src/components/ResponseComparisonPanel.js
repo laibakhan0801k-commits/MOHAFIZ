@@ -1,4 +1,5 @@
 'use client';
+import OtherIdeas from './OtherIdeas';
 
 // Dark green + lime tokens, matching PreventionPlanPanel.js and the
 // site-wide palette in tailwind.config.js exactly.
@@ -417,6 +418,8 @@ export default function ResponseComparisonPanel(props) {
               </div>
             );
           })}
+
+          <OtherIdeas ideas={result.other_ideas} T={T} />
 
           {proposals.length > 0 && (
             <div style={{ display: 'flex', gap: 6, marginTop: 10 }}>

@@ -5195,6 +5195,7 @@ export default function PlanWorkspace() {
   useEffect(() => { markersRef.current = markers; }, [markers]);
   useEffect(() => { closedRoadsRef.current = closedRoads; }, [closedRoads]);
   const lastActionsRef = useRef([]);
+  const [saveMessage, setSaveMessage] = useState(null);
   const beforeMapRef = useRef(null);
   const afterMapRef = useRef(null);
   const beforeMapContainer = useRef(null);
@@ -7717,15 +7718,12 @@ export default function PlanWorkspace() {
     return actions;
   }
 
-  // Saves this plan run to the user's account -- only when logged in
-  // (mohafiz_token present), fire-and-forget so it never blocks the
-  // report the user actually asked for. Same Bearer-token pattern
-  // Backend/main.py's get_current_user_id decodes (issued at /login),
-  // and the real placed markers/embankments/closedRoads at this exact
-  // moment -- not a re-derived guess.
-  function savePlanIfLoggedIn(planTypeToSave, reportSummary) {
+  // Saves the plan on screen to the user's account. Runs only from the
+  // "Save plan" button, so My Plans holds just what the user chose to keep.
+  async function savePlan() {
     var token = localStorage.getItem('mohafiz_token');
-    if (!token || !scenario) return;
+    if (!token) { setSaveMessage({ ok: false, text: 'Please log in to save plans.' }); return; }
+    if (!scenario) return;
 
     var scenarioSnapshot = {
       cause_type: (scenario.params && scenario.params.cause_type) || scenario.cause_type,
@@ -7733,28 +7731,42 @@ export default function PlanWorkspace() {
       params: (scenario.params && scenario.params.params) || null,
     };
 
-    var actionsSnapshot = planTypeToSave === 'response'
-      ? {
-          markers: markers.filter(function (m) { return m.planType === 'response'; }),
-          closedRoads: closedRoads,
-        }
-      : {
-          markers: markers.filter(function (m) { return m.planType === 'prevention'; }),
-          embankments: embankments.filter(function (e) { return e.planType === 'prevention'; }),
-        };
+    var actionsSnapshot, summary;
+    if (planType === 'response') {
+      var responseMarkers = markers.filter(function (m) { return m.planType === 'response'; });
+      actionsSnapshot = { markers: responseMarkers, closedRoads: closedRoads };
+      var items = buildReportItems(markers, closedRoads);
+      summary = responseImpactResult || { counts: buildReportCounts(items), itemCount: items.length };
+    } else {
+      actionsSnapshot = {
+        markers: markers.filter(function (m) { return m.planType === 'prevention'; }),
+        embankments: embankments.filter(function (e) { return e.planType === 'prevention'; }),
+      };
+      // Keep the impact result only if it was calculated for these actions.
+      var current = JSON.stringify(buildPreventionActions()) === JSON.stringify(lastActionsRef.current);
+      summary = current ? preventionResult : null;
+    }
 
-    fetch(API_URL + '/plans/save', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
-      body: JSON.stringify({
-        plan_type: planTypeToSave,
-        scenario_snapshot: scenarioSnapshot,
-        actions: actionsSnapshot,
-        report_summary: reportSummary || null,
-      }),
-    }).catch(function (err) {
+    setSaveMessage({ ok: true, text: 'Saving\u2026', busy: true });
+    try {
+      var res = await fetch(API_URL + '/plans/save', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+        body: JSON.stringify({
+          plan_type: planType,
+          scenario_snapshot: scenarioSnapshot,
+          actions: actionsSnapshot,
+          report_summary: summary || null,
+        }),
+      });
+      if (res.status === 401) { setSaveMessage({ ok: false, text: 'Please log in again to save plans.' }); return; }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      setSaveMessage({ ok: true, text: '\u2713 Plan saved successfully. You can see it in My Plans.' });
+    } catch (err) {
       console.error('Saving plan to account failed:', err);
-    });
+      setSaveMessage({ ok: false, text: 'Plan was not saved. Check the backend is running.' });
+    }
+    setTimeout(function () { setSaveMessage(null); }, 5000);
   }
 
   async function runPreventionSim() {
@@ -7781,7 +7793,6 @@ export default function PlanWorkspace() {
       var data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Simulation failed');
       setPreventionResult(data);
-      savePlanIfLoggedIn('prevention', data);
     } catch (err) {
       setPreventionError(err.message);
     } finally {
@@ -8242,7 +8253,8 @@ export default function PlanWorkspace() {
     } else {
       // removeEncroachment has no formFields at all; desilt/clearDrains/
       // warningGauge/greenBuffer get real tool defaults (see above).
-      params = defaultParamsForAiAction(proposal.action_type);
+      // A tested AI idea brings its own size, so the plan matches its test.
+      params = proposal.toolParams || defaultParamsForAiAction(proposal.action_type);
     }
 
     var payload = { lng: proposal.location.lon, lat: proposal.location.lat };
@@ -8325,7 +8337,6 @@ export default function PlanWorkspace() {
   function handlePrintReport() {
     const items = buildReportItems(markers, closedRoads);
     const counts = buildReportCounts(items);
-    savePlanIfLoggedIn('response', { counts: counts, itemCount: items.length });
     const html = buildReportHtml(scenario, items, counts);
     const w = window.open('', '_blank');
     if (!w) {
@@ -8347,7 +8358,6 @@ export default function PlanWorkspace() {
   function handleDownloadReportText() {
     const items = buildReportItems(markers, closedRoads);
     const counts = buildReportCounts(items);
-    savePlanIfLoggedIn('response', { counts: counts, itemCount: items.length });
     const text = buildReportText(scenario, items, counts);
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -8379,7 +8389,6 @@ export default function PlanWorkspace() {
           ? buildDamReleaseResponseImpact(scenario, geoData, responseMarkers, closedRoads)
           : buildRiverOverflowResponseImpact(scenario, geoData, responseMarkers, closedRoads);
     setResponseImpactResult(result);
-    savePlanIfLoggedIn('response', result);
   }
 
   if (!scenario) {
@@ -9397,6 +9406,31 @@ export default function PlanWorkspace() {
               {preventionError && (
                 <div style={{ marginTop: 6, fontSize: 10, color: '#dc2626', background: '#fef2f2', padding: 6, borderRadius: 6 }}>
                   {preventionError}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {(function () {
+          var placed = markers.filter(function (x) { return x.planType === planType; }).length +
+            (planType === 'response'
+              ? closedRoads.length
+              : embankments.filter(function (x) { return x.planType === 'prevention'; }).length);
+          if (placed === 0 && !saveMessage) return null;
+          var off = placed === 0 || !!(saveMessage && saveMessage.busy);
+          return (
+            <div style={{ marginTop: 10 }}>
+              <button
+                onClick={savePlan}
+                disabled={off}
+                style={{ width: '100%', padding: '9px', borderRadius: 10, border: 'none', background: '#C8FF2E', color: '#06241F', fontSize: 12, fontWeight: 800, cursor: off ? 'default' : 'pointer', opacity: off ? 0.6 : 1 }}
+              >
+                💾 Save plan
+              </button>
+              {saveMessage && (
+                <div role="status" style={{ position: 'fixed', top: 18, left: '50%', transform: 'translateX(-50%)', zIndex: 10000, maxWidth: '90vw', fontSize: 14, fontWeight: 700, padding: '12px 22px', borderRadius: 12, textAlign: 'center', boxShadow: '0 10px 30px rgba(0,0,0,0.35)', background: saveMessage.ok ? '#047857' : '#b91c1c', color: 'white' }}>
+                  {saveMessage.text}
                 </div>
               )}
             </div>

@@ -91,8 +91,8 @@ export default function LoginPage() {
             Pakistan&rsquo;s What IF Engine
           </p>
           <p className="mt-4 max-w-sm font-body text-base leading-relaxed text-mint">
-            Flood response digital twin for the Nullah Leh / Korang Nullah
-            corridor — Saidpur to Blue Area, Islamabad.
+            Flood response digital twin for the Lai Nullah basin,
+            Islamabad and Rawalpindi.
           </p>
         </div>
 

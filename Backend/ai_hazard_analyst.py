@@ -9,17 +9,23 @@ that actually appear in the real input; validate_hazard_response()
 strips out anything it invents before this ever reaches the Proposer or
 the user.
 """
+import numpy as np
+
 import json
 import logging
 import math
 
 import flood_engine
+import prevention_coverage
 import road_flooding
 import ai_llm
 
 # Propagates to uvicorn's own handler, so per-zone LLM failures are
 # visible in the terminal running the server instead of vanishing.
 logger = logging.getLogger(__name__)
+
+
+ZONE_BLOCK_DEG = 0.015
 
 
 def get_current_simulation_stats(water_level_m):
@@ -315,97 +321,41 @@ def _exposure_zone(simulation_stats, existing_zones):
 
 def run_hazard_analyst(simulation_stats, num_zones=2, deadline=None):
     """
-    Makes `num_zones` SEPARATE single-zone LLM calls rather than one
-    call asking for a JSON array of zone objects.
-
-    This is a real, evidence-based design decision, not the original
-    plan: the array-of-objects shape ({"priority_zones": [...]})
-    consistently failed Groq's server-side JSON validator for
-    qwen/qwen3.6-27b -- 0/15 across the full-facilities-list, trimmed-
-    list, flattened-bbox, and system+user-message-split variants tried
-    (scripts/test_hazard_analyst.py plus follow-up diagnostics run in
-    the same session). A single flat zone object succeeded 7/8 times
-    against the identical real data. Each call is told which facilities
-    earlier zones already covered, so it picks a genuinely different
-    area rather than repeating itself.
-
-    Partial results beat a failed request: if some zone calls fail even
-    after their own retries, the ones that succeeded are still
-    returned -- this can legitimately return fewer than num_zones
-    zones, including zero. Same principle for time: `deadline` (an
-    absolute time.time() cutoff shared with the Proposer stage by the
-    /ai/prevention/suggest endpoint's overall time budget -- Part 6) is
-    checked before starting each new zone call; without this, a run of
-    several 3-retry zone calls in a row (each retry can take up to
-    timeout_s=15s) could blow well past the endpoint's own stated
-    budget with nothing capping it, exactly the gap a real end-to-end
-    test caught before this was added.
-
-    num_zones default lowered from 3 to 2 after switching to Gemini:
-    the free tier caps requests at 5/minute for gemini-3.6-flash, and
-    this Hazard Analyst call is only the FIRST stage -- the Proposer/
-    Strategist that follows makes several more real calls per zone on
-    top of it, all sharing the same per-minute budget. One fewer zone
-    here leaves more of that shared budget for the stage that actually
-    turns a zone into a real proposal.
+    Priority zones taken straight from the flood map: the ~1.5 km blocks
+    with the most water and flooded buildings. This used to ask the model for
+    a bounding box, and it put zones far from the flood, so measures landed on
+    dry ground. No LLM call is made here.
     """
-    import time
+    level = simulation_stats["water_level_m"]
+    elevation, _ = flood_engine.load_dem()
+    west, south, east, north = flood_engine.get_dem_bounds()
+    mask = flood_engine.compute_flood_extent_on_array(elevation, level)[0]
+    rows, cols = np.nonzero(mask)
+    height, width = mask.shape
+    lons = west + (cols + 0.5) * (east - west) / width
+    lats = north - (rows + 0.5) * (north - south) / height
+    size = ZONE_BLOCK_DEG
+    blocks = {}
+    for key in zip(((lons - west) // size).astype(int), ((lats - south) // size).astype(int)):
+        blocks.setdefault((int(key[0]), int(key[1])), [0, 0])[0] += 1
+    for lon, lat in prevention_coverage.flooded_buildings(
+            elevation, (west, south, east, north), level):
+        key = (int((lon - west) // size), int((lat - south) // size))
+        if key in blocks:
+            blocks[key][1] += 1
 
+    # One building counts like about 0.8 ha of flooded ground.
+    best = sorted(blocks, key=lambda k: -(blocks[k][0] + 10 * blocks[k][1]))[:num_zones + 1]
     zones = []
-    covered_names = []
-    errors = []
-    for i in range(num_zones):
-        if deadline is not None and time.time() >= deadline:
-            logger.warning("hazard analyst: time budget reached, stopping after %d/%d zone calls", i, num_zones)
-            break
-        prompt = build_single_zone_prompt(simulation_stats, i + 1, num_zones, covered_names)
-        try:
-            # max_retries lowered from 3: on Gemini's free tier each
-            # retry is a real, rate-limited API call (5/minute total,
-            # shared across every zone and the Proposer that follows).
-            # 1 retry still recovers from a transient failure without
-            # spending most of the per-minute budget on one zone alone.
-            zone = ai_llm.call_llm_json(prompt, validate_fn=_validate_single_zone_shape, max_retries=1, deadline=deadline)
-        except Exception as ex:
-            # Previously a bare `except Exception: continue` with no
-            # logging. That silently converted a TOTAL LLM outage (an
-            # expired key, or -- the real case this was caught on -- a
-            # Groq 429 daily-token-quota rejection) into an empty
-            # priority_zones list, which the endpoint then returned as a
-            # perfectly successful 200. The UI could only report it as
-            # "0 priority zones identified from this simulation", which
-            # reads as "your scenario has no hazards" rather than "the
-            # AI never ran". Record the real error and keep going, so a
-            # single bad zone still doesn't sink the whole request.
-            logger.warning(
-                "hazard analyst: zone %d/%d failed: %s: %s",
-                i + 1, num_zones, type(ex).__name__, ex,
-            )
-            errors.append(ex)
-            continue
-        zones.append(zone)
-        covered_names.extend(zone.get("affected_facility_names", []))
-
-    # Partial results still beat a failed request (unchanged): if ANY
-    # zone came back, return what succeeded. But zero zones plus at
-    # least one real error is not a real "no hazards found" answer --
-    # it means the analyst never got an answer at all, so surface the
-    # actual cause instead of an empty-but-successful response.
-    if not zones and errors:
-        raise errors[-1]
-
-    response = validate_hazard_response({"priority_zones": zones}, simulation_stats)
-
-    # Make sure at least one zone sits where the flood actually exposes
-    # buildings -- see _exposure_zone. Appended after validation because
-    # this zone is built from real geometry, not from model output, so
-    # it has nothing to validate against a facility list.
-    extra = _exposure_zone(simulation_stats, response["priority_zones"])
-    if extra is not None:
-        # FIRST, not last. The Proposer works through zones in order
-        # against a shared wall-clock budget, so a zone appended at the
-        # end gets whatever time the others left it -- and this is the
-        # one zone guaranteed to contain buildings worth protecting.
-        response["priority_zones"].insert(0, extra)
-
-    return response
+    for bx, by in best:
+        bbox = [west + bx * size, south + by * size, west + (bx + 1) * size, south + (by + 1) * size]
+        names = [f["name"] for f in simulation_stats.get("affected_facilities", [])
+                 if f.get("name") and bbox[0] <= f.get("lon", 0) <= bbox[2] and bbox[1] <= f.get("lat", 0) <= bbox[3]]
+        pixels, buildings = blocks[(bx, by)]
+        zones.append({
+            "bbox": bbox,
+            "description": f"{pixels * flood_engine.PIXEL_AREA_M2 / 10000:.0f} ha under water and "
+                           f"{buildings} flooded buildings" + (f", near {names[0]}" if names else ""),
+            "affected_facility_names": names,
+        })
+    return {"priority_zones": zones}
