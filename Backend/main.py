@@ -11,7 +11,6 @@ import os
 import json
 import math
 import numpy as np
-from google.genai import errors as genai_errors
 from dotenv import load_dotenv
 
 from database import SessionLocal, User, Scenario, SavedPlan
@@ -20,6 +19,8 @@ import channel_model
 import road_flooding
 import routing
 import site_check
+import ai_llm
+import channel_works
 import waterlogging
 import prevention_validation
 import prevention_coverage
@@ -294,7 +295,13 @@ def run_flood_scenario(request: FloodRequest, db: Session = Depends(get_db)):
                 water_level_m, channel_model.split_level(water_level_m)[0],
                 remaining if request.cause_type == "drainage_failure" else 1.0)
 
+        # Same measure as the JICA tables (deeper than 0.3 m), for comparison.
+        hand, _ = flood_engine.load_dem()
+        deep = flood_engine.stage_grid(water_level_m) - hand >= 0.3
+        flooded_km2 = round(float(deep.sum()) * flood_engine.PIXEL_AREA_M2 / 1e6, 2)
+
         return {
+            "flooded_km2": flooded_km2,
             "waterlogging": ponding,
             "scenario_id": scenario.id,
             "cause_type": request.cause_type,
@@ -647,6 +654,7 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
     Shared by /prevention/simulate and /prevention/breakdown.
     If direct_water_level_m is provided, use it instead of computing from params."""
     embankments, ponds, widen_actions, encroachments, capacity_actions = _build_terrain_args(actions)
+    placed = [a if isinstance(a, dict) else dict(a) for a in actions]
 
     # Compute volume reduction from structural interventions (ponds, widening,
     # encroachment removal). These intercept or convey away flood volume before
@@ -666,6 +674,18 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
             _, wl_before = _resolve_water_level(cause_type, params)
         except (TypeError, KeyError):
             wl_before = flood_engine.severity_to_water_level(50)
+
+    # Desilting, unblocking and widening raise the capacity of the nullah
+    # where they stand (channel_works). Only tree buffers change the runoff of
+    # the whole catchment.
+    clean_mm = None
+    if (cause_type == "drainage_failure" and "rainfall_mm" in params
+            and params.get("nullah", "all") == "all"):
+        clean_mm = channel_model.storm_level(params["rainfall_mm"], params.get("duration_hr", 3))
+    drop = channel_works.stage_drop(placed, wl_before, clean_mm)
+    if wl_before < channel_model.RIVER:
+        capacity_actions = [a for a in capacity_actions if a["type"] == "greenBuffer"]
+        widen_actions = []
 
     capacity_meta = flood_engine.compute_capacity_gain(capacity_actions, cause_type=cause_type)
     rc_after = capacity_meta["runoff_coefficient_after"] if capacity_meta["applies_to_cause"] else 0.6
@@ -688,6 +708,8 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
     if protection.any():
         modified = modified + protection
         local_protection_m3 = structural_vol_m3
+    if drop is not None:
+        modified = modified + drop
 
     # A pond/widened channel/restored-channel footprint holds water BY
     # DESIGN — that's the measure working, not storm damage. Excluded here
@@ -715,6 +737,7 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         after_for_buildings = after_calc.copy()
         after_for_buildings[engineered_mask] = (
             elevation[engineered_mask] + protection[engineered_mask]
+            + (drop[engineered_mask] if drop is not None else 0)
         )
     after_buildings = flood_engine.count_affected_buildings_on_array(after_for_buildings, bounds, wl_after)
     after_depth = flood_engine.compute_depth_stats_on_array(after_calc, wl_after)
@@ -757,6 +780,7 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         "locally_protected_m3": round(local_protection_m3, 0),
         "pixels_saved": pixels_saved,
         "area_saved_m2": round(pixels_saved * flood_engine.PIXEL_AREA_M2, 0),
+        "nullah_impact": channel_works.per_nullah(before_mask, after_mask),
         # Flood reduction WHERE THE MEASURES ACT. The basin-wide
         # flooded_percent above is honest but is averaged over the whole
         # ~50km2 study area, almost none of which any measure touches --
@@ -764,7 +788,7 @@ def _run_prevention_sim(cause_type, params, actions, elevation, bounds, direct_w
         # nothing". Same two masks, restricted to the ground the plan
         # actually raised. See prevention_coverage.local_flood_reduction.
         "local_flood_reduction": prevention_coverage.local_flood_reduction(
-            before_mask, after_mask, protection
+            before_mask, after_mask, protection if drop is None else protection + drop
         ),
     })
 
@@ -979,7 +1003,7 @@ class AISuggestRequest(BaseModel):
 # whole request -- partial real results beat a failed one, especially
 # live. See ai_proposer.run_prevention_proposer's `deadline` param.
 #
-# Raised from 35 after switching to Gemini's free tier: ai_llm.py now
+# Raised from 35 once free-tier pacing was added: ai_llm.py now
 # genuinely sleeps between calls to stay under the 5-requests/minute
 # limit, so a real run's wall-clock time went up even though the number
 # of API calls it makes did not. 35s wasn't enough room for that pacing
@@ -1004,7 +1028,7 @@ def _ai_http_error(ex):
     """Turn an AI-pipeline exception into an HTTPException the UI can
     actually act on.
 
-    A Gemini quota/rate-limit rejection is not an internal server error
+    A Groq quota/rate-limit rejection is not an internal server error
     and not "this simulation has no hazards" -- both of which is how it
     used to surface (the hazard analyst swallowed it and returned zero
     zones with a 200). It gets its own 429, so the user knows to wait
@@ -1014,19 +1038,20 @@ def _ai_http_error(ex):
     """
     import traceback
 
-    if isinstance(ex, genai_errors.APIError):
-        if ex.code == 429:
+    if isinstance(ex, ai_llm.APIError):
+        code = getattr(ex, "status_code", None)
+        if code == 429:
             detail = (
-                "Gemini API quota reached, so the AI agents could not run. "
+                "Groq API quota reached, so the AI agents could not run. "
                 "This is an account limit, not a problem with your scenario. "
-                "Gemini reported: " + str(getattr(ex, "message", None) or ex)
+                "Groq reported: " + str(getattr(ex, "message", None) or ex)
             )
             return HTTPException(status_code=429, detail=detail)
 
-        if ex.code in (401, 403):
+        if code in (401, 403):
             return HTTPException(
                 status_code=502,
-                detail="Gemini rejected the API key (check GEMINI_API_KEY in Backend/.env). Gemini reported: " + str(ex),
+                detail="Groq rejected the API key (check GROQ_API_KEY in Backend/.env). Groq reported: " + str(ex),
             )
 
         return HTTPException(
@@ -1124,7 +1149,7 @@ class AIResponseCompareRequest(BaseModel):
 
 
 # See AI_SUGGEST_TIME_BUDGET_S's comment -- raised for the same reasons:
-# room for ai_llm.py's Gemini free-tier pacing, and room for a rejected
+# room for ai_llm.py's free-tier pacing, and room for a rejected
 # attempt already in flight to actually finish before the next one starts.
 AI_RESPONSE_TIME_BUDGET_S = int(os.environ.get("AI_RESPONSE_TIME_BUDGET_S") or 300)
 

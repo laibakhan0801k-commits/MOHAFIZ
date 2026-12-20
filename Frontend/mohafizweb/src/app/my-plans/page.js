@@ -364,7 +364,7 @@ export default function MyPlansPage() {
                               <div>
                                 <div className="font-body text-[11px] uppercase tracking-wide text-mint/60 mb-1">Before</div>
                                 <div className="font-body text-xs text-paper space-y-0.5">
-                                  <div>{summary.before.flooded_percent}% area flooded</div>
+                                  <div>{summary.before.flooded_pixels != null ? (summary.before.flooded_pixels * 795.5 / 1e6).toFixed(2) + " km² flooded area" : summary.before.flooded_percent + "% area flooded"}</div>
                                   <div>{summary.before.roads_cut} roads cut</div>
                                   <div>{summary.before.buildings_affected} buildings affected</div>
                                   <div>{summary.before.avg_depth_m}m avg depth</div>
@@ -373,7 +373,7 @@ export default function MyPlansPage() {
                               <div>
                                 <div className="font-body text-[11px] uppercase tracking-wide text-flow/80 mb-1">After</div>
                                 <div className="font-body text-xs text-paper space-y-0.5">
-                                  <div>{summary.after.flooded_percent}% area flooded</div>
+                                  <div>{summary.after.flooded_pixels != null ? (summary.after.flooded_pixels * 795.5 / 1e6).toFixed(2) + " km² flooded area" : summary.after.flooded_percent + "% area flooded"}</div>
                                   <div>{summary.after.roads_cut} roads cut</div>
                                   <div>{summary.after.buildings_affected} buildings affected</div>
                                   <div>{summary.after.avg_depth_m}m avg depth</div>

@@ -19,6 +19,7 @@ import road_flooding
 import prevention_constants as C
 import prevention_validation as V
 import site_check
+import channel_works
 import ai_candidates as AC
 import ai_llm
 import prevention_coverage as PCOV
@@ -465,6 +466,14 @@ def compute_real_impact(action_type, candidate, parameters, elevation, dem_bound
         # plan (flood_engine.compute_capacity_gain), not a single
         # terrain-modification action in isolation.
         modified = elevation
+
+    drop = channel_works.stage_drop(
+        [{"type": action_type, "lon": candidate["lon"], "lat": candidate["lat"],
+          "params": parameters}], water_level_m)
+    if drop is not None:
+        # The measure acts on the channel itself (see channel_works).
+        modified = elevation + drop
+        line_coords = None
 
     after_mask, after_stats = flood_engine.compute_flood_extent_on_array(modified, water_level_m)
     after_roads = road_flooding.get_flooded_roads_on_array(water_level_m, modified, dem_bounds)

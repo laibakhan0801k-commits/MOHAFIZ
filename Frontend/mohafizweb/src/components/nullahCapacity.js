@@ -16,21 +16,24 @@ export const levelText = (wl) => (wl >= 1e7
   : `${Math.round((wl % 1000) * 10) / 10} mm storm`);
 export const buildingStormLimit = (wl) => (wl >= 1e7 ? 0 : wl % 1000);
 
-// Table R B.7, Lai Nullah between bridges, upstream to downstream (m3/s).
-const LAI_SECTIONS = [
-  ['Kattarian – Parrian', 640], ['Parrian – Khayaban', 690], ['Khayaban – Pir Wadhai', 880],
-  ['Pir Wadhai – Gunj Mandi', 890], ['Gunj Mandi – Ratta', 890], ['Ratta – City Saddar', 880],
-  ['City Saddar – Gawal Mandi', 850], ['Gawal Mandi – Murree Rd', 800], ['Murree Rd – Railway Rd', 780],
-  ['Railway Rd – Dhok C. Din', 770], ['Dhok C. Din – Chaklala', 620],
-];
-const laiTable = `<table style="font-size:11px;margin-top:4px;border-collapse:collapse">${LAI_SECTIONS
-  .map(([n, c]) => `<tr><td style="padding-right:10px">${n}</td><td><b>${c}</b></td></tr>`)
-  .join('')}</table>`;
+// Table R B.7 (m3/s), placed by approximate bridge latitude. Same points as
+// _LAI_LAT / _LAI_TODAY in Backend/channel_model.py, so the hover shows what
+// the model uses at that spot.
+const LAI_LAT = [33.590, 33.598, 33.608, 33.625, 33.635, 33.640, 33.645];
+const LAI_CAPACITY = [620, 620, 800, 890, 880, 690, 640];
+function laiCapacityAt(lat) {
+  const last = LAI_LAT.length - 1;
+  if (lat <= LAI_LAT[0]) return LAI_CAPACITY[0];
+  if (lat >= LAI_LAT[last]) return LAI_CAPACITY[last];
+  const i = LAI_LAT.findIndex((x) => x >= lat);
+  const share = (lat - LAI_LAT[i - 1]) / (LAI_LAT[i] - LAI_LAT[i - 1]);
+  return Math.round((LAI_CAPACITY[i - 1] + share * (LAI_CAPACITY[i] - LAI_CAPACITY[i - 1])) / 10) * 10;
+}
 
 // The app's text colour is light, and MapLibre popups are white.
 const dark = (html) => `<div style="color:#0f172a">${html}</div>`;
 
-export function nullahPopupHTML(props, flows) {
+export function nullahPopupHTML(props, flows, lat) {
   const name = props.nullah;
   const small = 'color:#64748b;font-size:11px;max-width:230px';
   if (!name) {
@@ -52,7 +55,7 @@ export function nullahPopupHTML(props, flows) {
   const capacity = !CAPACITY[name] && name !== 'Lai Nullah'
     ? 'Capacity: <b>not measured</b> (model estimate)'
     : name === 'Lai Nullah'
-    ? `Capacity by section, m³/s (JICA, design after improvement)${laiTable}`
+    ? `Capacity here: <b>about ${laiCapacityAt(lat)} m³/s</b> (JICA, design after improvement)`
     : `Capacity: <b>${CAPACITY[name]}</b>`;
   return dark(`<strong>${name}</strong><br/>${capacity}${now}`);
 }

@@ -126,15 +126,15 @@ export default function FloodMap() {
   const [layers, setLayers] = useState({
     base: true,
     buildings: true,
-    hospitals: true,
+    hospitals: false,
     shelters: false,
     water: true,
     greenery: true,
     studyArea: true,
     floodOverlay: true,
     cutRoads: true,
-    drainageRisk: true,
-    lowPoints: true,
+    drainageRisk: false,
+    lowPoints: false,
   });
 
   const [causeType, setCauseType] = useState('rainfall');
@@ -296,7 +296,7 @@ export default function FloodMap() {
           mapRef.current.getCanvas().style.cursor = 'pointer';
           nullahPopup
             .setLngLat(e.lngLat)
-            .setHTML(nullahPopupHTML(e.features[0].properties, nullahFlowsRef.current))
+            .setHTML(nullahPopupHTML(e.features[0].properties, nullahFlowsRef.current, e.lngLat.lat))
             .addTo(mapRef.current);
         });
         mapRef.current.on('mouseleave', 'waterways-hit', () => {
@@ -337,6 +337,7 @@ export default function FloodMap() {
         mapRef.current.addSource('drainage-risk', { type: 'geojson', data: risk });
         mapRef.current.addLayer({
           id: 'drainage-risk-fill',
+          layout: { visibility: 'none' },
           type: 'fill',
           source: 'drainage-risk',
           paint: {
@@ -352,6 +353,7 @@ export default function FloodMap() {
         });
         mapRef.current.addLayer({
           id: 'drainage-risk-outline',
+          layout: { visibility: 'none' },
           type: 'line',
           source: 'drainage-risk',
           paint: {
@@ -397,6 +399,7 @@ export default function FloodMap() {
         // Ordinary terrain sags: real dips, but not grade-separated.
         mapRef.current.addLayer({
           id: 'road-low-points-sag',
+          layout: { visibility: 'none' },
           type: 'circle',
           source: 'road-low-points',
           filter: ['==', ['get', 'kind'], 'sag'],
@@ -410,6 +413,7 @@ export default function FloodMap() {
         // These are the ones that drown vehicles.
         mapRef.current.addLayer({
           id: 'road-low-points-underpass',
+          layout: { visibility: 'none' },
           type: 'circle',
           source: 'road-low-points',
           filter: ['==', ['get', 'kind'], 'underpass'],
@@ -463,6 +467,7 @@ export default function FloodMap() {
 
         mapRef.current.addLayer({
           id: 'hospitals-glow',
+          layout: { visibility: 'none' },
           type: 'circle',
           source: 'facilities',
           filter: ['in', ['get', 'amenity'], ['literal', ['hospital', 'clinic', 'doctors']]],
@@ -476,6 +481,7 @@ export default function FloodMap() {
 
         mapRef.current.addLayer({
           id: 'hospitals',
+          layout: { visibility: 'none' },
           type: 'circle',
           source: 'facilities',
           filter: ['in', ['get', 'amenity'], ['literal', ['hospital', 'clinic', 'doctors']]],
@@ -1144,6 +1150,13 @@ export default function FloodMap() {
             </div>
           </div>
         )}
+        {floodResult && floodResult.flooded_km2 != null && (
+          <div style={{ marginTop: '8px', background: '#eff6ff', borderRadius: '12px', padding: '10px', textAlign: 'center' }}>
+            <div style={{ fontSize: '20px', fontWeight: 800, color: '#2563eb' }}>{floodResult.flooded_km2} km²</div>
+            <div style={{ fontSize: '10px', color: '#64748b', fontWeight: 600 }}>flooded deeper than 0.3 m (same measure as JICA)</div>
+          </div>
+        )}
+
         {floodResult && floodResult.waterlogging && floodResult.waterlogging.cells > 0 && (
           <div style={{ marginTop: '8px', background: '#faf5ff', borderRadius: '12px', padding: '10px', fontSize: '11px', lineHeight: 1.5, color: '#6b21a8' }}>
             <b>Purple: possible rain waterlogging (estimate)</b><br />

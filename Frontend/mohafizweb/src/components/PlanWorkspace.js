@@ -9476,17 +9476,17 @@ export default function PlanWorkspace() {
         )}
 
         {planType === 'response' && closedRoads.length > 0 && (
-          <div style={{ fontSize: 12, color: '#334155', marginBottom: 5 }}>
+          <div style={{ fontSize: 12, color: 'inherit', marginBottom: 5 }}>
             🚧 <b>{closedRoads.length}</b> road{closedRoads.length > 1 ? 's' : ''} closed
             {closedRoads.map(function (r, i) {
               return (
                 <div key={r._uid || i} style={{ fontSize: 10, marginLeft: 20, marginTop: 4, padding: 6, background: '#f8fafc', borderRadius: 6 }}>
                   <div style={{ color: '#475569', fontWeight: 700 }}>
-                    {r.roadName || (r.roadHighwayType ? String(r.roadHighwayType).replace(/_/g, ' ') : 'Road') + ' segment'}
+                    {r.roadName || (r.roadHighwayType ? String(r.roadHighwayType).replace(/_/g, ' ').replace(/^./, function (c) { return c.toUpperCase(); }) + ' road' : 'Road')}
                   </div>
-                  <div style={{ color: '#b91c1c', fontWeight: 600 }}>
-                    {r.depthM !== undefined ? formatDepth(r.depthM) + ' of water' : 'depth not recorded'}
-                  </div>
+                  {r.depthM !== undefined && (
+                    <div style={{ color: '#b91c1c', fontWeight: 600 }}>{formatDepth(r.depthM)} of water</div>
+                  )}
                   {r.durationHr ? (
                     <div style={{ color: '#64748b' }}>expected {r.durationHr}h</div>
                   ) : null}
@@ -9808,7 +9808,7 @@ export default function PlanWorkspace() {
                 <div style={{ fontSize: 13, fontWeight: 700, color: '#dc2626', marginBottom: 8 }}>Before (no prevention)</div>
                 <div ref={beforeMapContainer} style={{ width: '100%', height: 200, borderRadius: 10, border: '1px solid #fecaca', marginBottom: 8, overflow: 'hidden' }} />
                 <div style={{ fontSize: 11, color: '#334155' }}>
-                  <div style={{ marginBottom: 3 }}><b>{preventionResult.before.flooded_percent}%</b> area flooded</div>
+                  <div style={{ marginBottom: 3 }}><b>{(preventionResult.before.flooded_pixels * 795.5 / 1e6).toFixed(2)} km²</b> flooded area</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.before.roads_cut}</b> roads cut</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.before.buildings_affected}</b> buildings affected</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.before.avg_depth_m}m</b> avg depth</div>
@@ -9819,7 +9819,7 @@ export default function PlanWorkspace() {
                 <div style={{ fontSize: 13, fontWeight: 700, color: '#059669', marginBottom: 8 }}>After (with prevention)</div>
                 <div ref={afterMapContainer} style={{ width: '100%', height: 200, borderRadius: 10, border: '1px solid #bbf7d0', marginBottom: 8, overflow: 'hidden' }} />
                 <div style={{ fontSize: 11, color: '#334155' }}>
-                  <div style={{ marginBottom: 3 }}><b>{preventionResult.after.flooded_percent}%</b> area flooded</div>
+                  <div style={{ marginBottom: 3 }}><b>{(preventionResult.after.flooded_pixels * 795.5 / 1e6).toFixed(2)} km²</b> flooded area</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.after.roads_cut}</b> roads cut</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.after.buildings_affected}</b> buildings affected</div>
                   <div style={{ marginBottom: 3 }}><b>{preventionResult.after.avg_depth_m}m</b> avg depth</div>
@@ -9873,21 +9873,22 @@ export default function PlanWorkspace() {
                       the ground these measures actually raise -- so it is
                       preferred over the study-area percentage, which is tiny
                       only because almost none of that area is near a measure. */}
+                  {/* Impact measured against the flooded area only, not the
+                      whole study area. */}
+                  {preventionResult.before.flooded_pixels > 0 && (
+                    <div style={{ textAlign: 'center', fontSize: 13, color: '#0f172a', marginTop: 7 }}>
+                      <b style={{ color: goodColor }}>{(100 * impact.pixelsSaved / preventionResult.before.flooded_pixels).toFixed(1)}%</b> of
+                      {' '}the whole flooded area ({(preventionResult.before.flooded_pixels * 795.5 / 1e6).toFixed(2)} km²) is saved
+                    </div>
+                  )}
                   {(function () {
                     var lfr = preventionResult.after && preventionResult.after.local_flood_reduction;
                     if (lfr) {
                       return (
                         <div style={{ textAlign: 'center', fontSize: 11.5, color: '#475569', marginTop: 7 }}>
-                          <b style={{ color: goodColor }}>{lfr.reduction_percent}%</b> of the flooding on the ground
-                          these measures protect is gone
+                          Near the measures only: <b style={{ color: goodColor }}>{lfr.reduction_percent}%</b> of the flooding
+                          there is gone
                           {' '}({lfr.flooded_percent_before}% &rarr; {lfr.flooded_percent_after}% under water)
-                        </div>
-                      );
-                    }
-                    if (impact.floodedPercentChange > 0) {
-                      return (
-                        <div style={{ textAlign: 'center', fontSize: 10, color: '#94a3b8', marginTop: 3 }}>
-                          {impact.floodedPercentChange}% less flood area
                         </div>
                       );
                     }
@@ -9931,6 +9932,33 @@ export default function PlanWorkspace() {
               </span>
             </div>
 
+            {preventionResult.after.nullah_impact && preventionResult.after.nullah_impact.length > 0 && (
+              <div style={{ marginTop: 12, border: '1px solid #e2e8f0', borderRadius: 12, padding: '10px 14px', fontSize: 12, color: '#0f172a' }}>
+                <div style={{ fontWeight: 800, marginBottom: 6 }}>Impact on each flooding nullah</div>
+                <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                  <thead>
+                    <tr style={{ textAlign: 'left', color: '#64748b' }}><th>Nullah</th><th>Flooded before</th><th>After</th><th>Reduced</th></tr>
+                  </thead>
+                  <tbody>
+                    {preventionResult.after.nullah_impact.map(function (n) {
+                      const ha = function (m2) { return (m2 / 10000).toFixed(1) + ' ha'; };
+                      return (
+                        <tr key={n.name} style={{ borderTop: '1px solid #f1f5f9' }}>
+                          <td>{n.name}</td><td>{ha(n.flooded_before_m2)}</td><td>{ha(n.flooded_after_m2)}</td>
+                          <td style={{ fontWeight: 700, color: n.saved_m2 > 0 ? '#059669' : '#64748b' }}>
+                            {n.saved_m2 > 0 ? ha(n.saved_m2) + ' (' + n.saved_percent + '%)' : 'no change'}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <div style={{ marginTop: 6, fontSize: 10.5, color: '#64748b' }}>
+                  Estimate: channel assumed 5 m deep, 30 m wide on Lai Nullah and 10 m elsewhere. Side streams that back up from a nullah improve with it.
+                </div>
+              </div>
+            )}
+
             {(preventionResult.difference.water_level_saved_m > 0 || preventionResult.difference.volume_stored_m3 > 0) && (
               <div style={{
                 background: '#eff6ff',
@@ -9960,7 +9988,7 @@ export default function PlanWorkspace() {
                       <span style={{ fontWeight: 800 }}>{Number(preventionResult.difference.volume_stored_m3).toLocaleString()} m³ intercepted locally</span>
                       <span style={{ color: '#3b82f6', marginLeft: 6 }}>—</span>
                       <span style={{ marginLeft: 6 }}>
-                        a single measure can&apos;t lower this river&apos;s overall flood stage, but it protects the ground around it (see green area above)
+                        this protects the ground around the measure only (see green area above)
                       </span>
                     </>
                   )}
@@ -9968,7 +9996,7 @@ export default function PlanWorkspace() {
               </div>
             )}
 
-            {preventionResult.capacity && preventionResult.capacity.applies_to_cause && (
+            {preventionResult.capacity && preventionResult.capacity.applies_to_cause && preventionResult.capacity.runoff_coefficient_after < 0.6 && (
               <div style={{ fontSize: 10, color: '#64748b', marginBottom: 10, padding: '0 4px' }}>
                 Runoff coefficient: {preventionResult.capacity.runoff_coefficient_before || 0.6} → <b>{preventionResult.capacity.runoff_coefficient_after}</b>
                 {preventionResult.capacity.total_treated_length_m > 0 && (

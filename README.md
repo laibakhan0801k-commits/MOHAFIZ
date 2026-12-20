@@ -21,7 +21,7 @@ own deterministic code does the rest:
 | Step | Who does it | Guarantee |
 |---|---|---|
 | Enumerate candidate points | Deterministic, from OSM + DEM geometry | Never a hallucinated lat/lon |
-| Choose among them | Gemini | Judgement only, by id |
+| Choose among them | Groq | Judgement only, by id |
 | Validate the choice | The **same** rules a human click faces | AI can't bypass a rule you can't |
 | Compute the impact | Real terrain physics, re-run on modified DEM | No LLM-authored numbers |
 
@@ -120,7 +120,7 @@ graph TD
         L["response_validation + _rainfall / _drainage / _dam"]
     end
 
-    subgraph Agents["AI Planners — Gemini"]
+    subgraph Agents["AI Planners — Groq"]
         M["Hazard Analyst → priority zones"]
         N["Proposer → prevention actions"]
         O["Hazard Reader → uncovered zones"]
@@ -176,7 +176,7 @@ graph TD
 
 **How a plan is produced.** The Hazard Analyst reads real simulation stats and names
 priority zones. Candidate generators enumerate real points inside those zones — on the
-channel, offset onto its banks, on road segments, at facilities. Gemini picks **ids** from
+channel, offset onto its banks, on road segments, at facilities. Groq picks **ids** from
 that list. Every pick runs through the *same* validators a human click faces, and the
 impact is a real recomputation on a modified DEM. The model never emits a coordinate or a
 number.
@@ -202,7 +202,7 @@ MOHAFIZ/
 │   ├─ response_validation_drainage.py
 │   ├─ response_validation_dam.py
 │   │
-│   ├─ ai_llm.py                     Gemini client, shared rate limiter, JSON contract
+│   ├─ ai_llm.py                     Groq client, shared rate limiter, JSON contract
 │   ├─ ai_hazard_analyst.py          Agent 1 — priority zones from real stats
 │   ├─ ai_candidates.py              Real candidate points (prevention)
 │   ├─ ai_proposer.py                Agent 2 — validated prevention proposals
@@ -238,7 +238,7 @@ MOHAFIZ/
 **Backend** — Python / FastAPI `0.141`
 `rasterio` (DEM), `shapely` `2.1` + STRtree (geometry, spatially indexed), `numpy`
 (raster maths), `networkx` + `osmnx` (routable road graph), `SQLAlchemy` `2.0` +
-PostgreSQL, `python-jose` JWT + `bcrypt`, `google-genai` (Gemini).
+PostgreSQL, `python-jose` JWT + `bcrypt`, `groq` (Groq).
 
 **Frontend** — Next.js `16.3` (Turbopack) / React `19.2`
 `maplibre-gl` `5.24` (3D terrain + interactive planning), `deck.gl` `9.3`, `@turf/turf`
@@ -288,8 +288,8 @@ npm run dev
 
 Open http://localhost:3000.
 
-`Backend/.env` needs `DATABASE_URL`, `SECRET_KEY`, `GEMINI_API_KEY`, and optionally
-`GEMINI_MAX_CALLS_PER_MIN` (default 8) and `AI_SUGGEST_TIME_BUDGET_S` /
+`Backend/.env` needs `DATABASE_URL`, `SECRET_KEY`, `GROQ_API_KEY`, and optionally
+`GROQ_MAX_CALLS_PER_MIN` (default 25) and `AI_SUGGEST_TIME_BUDGET_S` /
 `AI_RESPONSE_TIME_BUDGET_S` (default 300).
 
 ---
